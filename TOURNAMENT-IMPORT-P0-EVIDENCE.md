@@ -130,3 +130,84 @@ residue.
    (a vendor-side migration, separately authorized). No NodeSend code change is expected to be needed.
 4. Do not repeat failed imports automatically; do not change RLS or permissions to "fix" a refusal that
    the diagnostic has not yet explained.
+
+---
+
+## 10. RESOLVED — later the same day. SUPERSEDES §3 and §9 item 3.
+
+The shipped diagnostic did its job. A live import answered:
+
+`value_too_long(Data too long for column 'dealer')`
+
+**The cause is the `tournament_boards.dealer` column, not `hands_json`.** The width hypothesis for
+`hands_json` (§3, §9.3) is **dead** and no longer being pursued: the same import carried complete 52-card
+deals into `hands_json`, which the documented schema types as `text`, without complaint.
+
+### Why the column is the defect and not the writer
+
+| Source | What it says about `dealer` |
+|---|---|
+| Greta `docs/NCB-TOURNAMENT-MIGRATION-PLAN-2026-11-22.md` §`tournament_boards` | `dealer` **`varchar(8)`**, values `North` / `East` / `South` / `West`, "[Dealer] tag is authoritative" |
+| Greta `src/services/tournamentStore.js:847` (its OWN persistence boundary, same table) | `dealer: readSeat(board.dealer)` |
+| same file, `TOURNAMENT_SEATS` | `['North','East','South','West']` — full names |
+| same file, `verifyBoardRow:421` (its read path) | `readSeat(row.dealer) === null` ⇒ `dealer '…' is outside the vocabulary` |
+| NodeSend `tournamentNcbStore.js:634` | `[C.boards.dealer]: eq(board.dealer)` — also full names |
+
+Both applications write full names, and the documented column holds them. So the deployed column was
+created narrower than its own migration plan. **NodeSend is not the deviant writer.**
+
+### The bound is derived, not assumed
+
+The HAR shows 8 boards each of `North`(5) `East`(4) `South`(5) `West`(4), and **all 32** failed. A modelled
+column of width 4 refuses exactly the 16 `North`/`South` boards (arm `E7`) and admits the 16
+`East`/`West` ones; production refused all 32. Therefore the deployed width is **≤ 3 characters** — which
+also means it is not `varchar(8)`. The exact definition is still not inspectable (NCB MCP blocks column
+DDL), so ≤3 is a derived bound, not a measurement of `SHOW CREATE TABLE`.
+
+### The correction is DDL, and seat-code normalization must NOT be done
+
+Required (owner-executed, outside this repository):
+
+```
+ALTER TABLE tournament_boards MODIFY COLUMN dealer VARCHAR(8) NOT NULL;
+ALTER TABLE tournament_boards MODIFY COLUMN vulnerability VARCHAR(8) NOT NULL;
+```
+
+`vulnerability` is included deliberately: its values are `None`(4) / `NS`(2) / `EW`(2) / `Both`(4), so a
+column narrow enough to reject `East` will reject `None` and `Both` too. Fixing `dealer` alone would
+surface the identical failure one column later — arm `E9` reproduces exactly that two-step.
+
+Normalizing full names to `N`/`E`/`S`/`W` at NodeSend's persistence boundary was evaluated and
+**rejected**: `readSeat("N")` returns `null`, so every row NodeSend wrote would be reported by the
+frontend as `dealer 'N' is outside the vocabulary` — a "fix" that makes imports succeed while making the
+imported boards unreadable, and that Greta would keep failing to write anyway. The suite now pins this:
+mutating the store to write seat codes turns **9 arms red** (`M22`), and `E4`/`E5` assert the code keeps
+writing the documented full name.
+
+### What NodeSend changed for this cause
+
+**Nothing in production code.** `git diff da49f84 -- tournaments/ bridge.js ncb/ clubs/ Dockerfile` is
+empty; the change is test-and-evidence only (`verify-tournament-import-failure.mjs`, +11 arms `E1`–`E9`,
+`E6b`, `E7b`, and a vendor model that finally gives `dealer`/`vulnerability` column widths).
+
+New arms: `E1` exact 32-board cycling pattern reproduces 0/32 · `E2` names the `dealer` column · `E3`
+nothing landed, header removed, nothing published · `E4` dealer written verbatim · `E5` a stored 1-char
+dealer is unreadable (why normalization corrupts) · `E6` strict validation across `Z`,`N`,`n`,`NORTH`,
+`''`,`Northeast`,`north`,`null` → all 400 `invalid_dealer`, nothing written · `E6b` padded `  North  ` /
+`\tEast\n` trimmed at the boundary so padding cannot overflow the column · `E7`/`E7b` the derived bound
+plus cleanup of the 16 landed rows · `E8` **decisive control**: the identical 32-board set imports
+cleanly at the documented `varchar(8)` · `E9` widening `dealer` alone uncovers `vulnerability`.
+
+One arm was re-aimed rather than weakened, and the reason is recorded in the file: an earlier `E6`
+expected `"North "` to be refused, but `normalizeBoardInput` trims dealer at the input boundary before
+validating — the same documented rule already applied to `board_number` — so the subject became
+"padding cannot reach the column", asserted by `E6b`. Mutation results: `M22` seat-code normalization →
+**9 red**; `M23` validation removed → 2 red; `M24` boundary trim removed → 1 red; `M25` column-name
+extraction broken → 4 red.
+
+### Status
+
+Backend: nothing to deploy for this cause; `da49f84` on `main` already reports it correctly.
+Blocker: the two `ALTER TABLE` statements above, which are vendor-side DDL and outside this turn's
+restrictions. Until they run, every 32-board PBN import will keep failing 0/32 — correctly, loudly, and
+now with the reason named.
