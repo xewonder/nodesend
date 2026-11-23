@@ -105,6 +105,12 @@ const COLUMNS = {
 // name, it has a TYPE and a WIDTH, and it can be missing from the grant.
 const VENDOR = {
   handsJsonColumnChars: 4096,      // TEXT-ish today; 255 reproduces the leading production hypothesis
+  // The CONFIRMED production shape: `dealer` was created narrower than the documented varchar(8), so
+  // 'North' (5) and 'East'/'West' (4) are all refused. Default 8 = the documented plan, which accepts
+  // every value; 1 or 3 reproduces production. Same rule modelled for `vulnerability`, because a
+  // migration that widens only `dealer` can uncover a second narrow column on the very next board.
+  dealerColumnChars: 8,
+  vulnerabilityColumnChars: 8,
   requiredNoDefault: null,         // a column name that is NOT NULL with no default value
   insertGrantDenied: new Set(),    // tables the service account may not insert into
   refuseBoardNumbers: new Set(),   // per-row refusal, the only way to get a PARTIAL landing left
@@ -205,6 +211,20 @@ globalThis.fetch = async (url, init = {}) => {
     }
     const clash = uniqueViolation(table, body ?? {});
     if (clash) return json({ status: 'failed', error: clash }, 500);
+    // Column-width rules, applied in the order the columns are defined, because that is the order the
+    // vendor reports the first offending column in. `dealer` is the CONFIRMED production failure;
+    // `vulnerability` is modelled alongside it so a single-column migration can be tested for being
+    // sufficient before it is run.
+    if (table === 'tournament_boards') {
+      const dealer = String(body?.dealer ?? '');
+      if (dealer.length > VENDOR.dealerColumnChars) {
+        return json({ status: 'failed', error: `Data too long for column 'dealer' at row 1` }, 500);
+      }
+      const vuln = String(body?.vulnerability ?? '');
+      if (vuln.length > VENDOR.vulnerabilityColumnChars) {
+        return json({ status: 'failed', error: `Data too long for column 'vulnerability' at row 1` }, 500);
+      }
+    }
     const hands = String(body?.hands_json ?? '');
     if (table === 'tournament_boards' && hands.length > VENDOR.handsJsonColumnChars) {
       const echoed = VENDOR.echoSubmittedValue ? ` value '${hands}'` : '';
@@ -271,7 +291,8 @@ const boards = (count) => Array.from({ length: count }, (_, i) => board(i + 1));
 
 const resetVendor = () => {
   Object.assign(VENDOR, {
-    handsJsonColumnChars: 4096, requiredNoDefault: null, acceptButDoNotStore: false,
+    handsJsonColumnChars: 4096, dealerColumnChars: 8, vulnerabilityColumnChars: 8,
+    requiredNoDefault: null, acceptButDoNotStore: false,
     echoSubmittedValue: false, createResponseShape: 'id', plantedProse: '', rawProse: null
   });
   VENDOR.insertGrantDenied = new Set();
@@ -679,6 +700,118 @@ check('D27c. an unlisted dotted host is still caught when it arrives with a port
   !storeRules.safeUpstreamFragment('connect to mysql-host-node7.private:3306 timed out').includes('mysql-host-node7.private')
     && storeRules.containsSensitiveShape('mysql-host-node7.private:3306') === true,
   storeRules.safeUpstreamFragment('connect to mysql-host-node7.private:3306 timed out'));
+
+/*
+ * ── THE CONFIRMED PRODUCTION CAUSE: dealer column width ─────────────────────────────────────────
+ * Production answered `value_too_long(Data too long for column 'dealer')`. The documented schema
+ * (BridgeMind-Greta docs/NCB-TOURNAMENT-MIGRATION-PLAN-2026-11-22.md §tournament_boards) specifies
+ * `dealer varchar(8)` holding `North | East | South | West`, and the frontend's OWN persistence
+ * boundary writes those full names (tournamentStore.js `dealer: readSeat(board.dealer)`, with
+ * TOURNAMENT_SEATS = ['North','East','South','West']). So NodeSend is not the deviant writer, and the
+ * deployed column — not the code — is the mismatch.
+ *
+ * These arms therefore pin THREE things: the failure reproduces exactly; the code must keep writing the
+ * full name (a seat-code "fix" would be rejected by the frontend's own reader, arm E3); and the width
+ * bound is DERIVED from the observed 32/32 pattern rather than assumed (E6 vs E7 — at 4 characters only
+ * 16 boards fail, and production failed 32, so the deployed column is at most 3 wide).
+ */
+const harBoards = () => Array.from({ length: 32 }, (_, i) => board(i + 1, i * 4))
+  .map((b, i) => ({ ...b, dealer: ['North', 'East', 'South', 'West'][i % 4] }));
+const dealerBodies = () => calls.data
+  .filter((c) => String(c.pathname) === '/data/create/tournament_boards')
+  .map((c) => c.body?.dealer);
+
+resetVendor();
+VENDOR.dealerColumnChars = 1;                       // the production shape
+let r = await ask('POST', '/tournaments', { name: 'Autumn Congress — Section A', visibility: 'private', source_label: 'pbn', boards: harBoards() });
+const dealerText = text(r);
+check('E1. the exact HAR pattern (32 boards cycling North/East/South/West) reproduces 0/32 against a narrow dealer column',
+  r.status === 422 && r.body?.error === 'import_incomplete' && dealerText.includes('0/32 board write(s)')
+    && r.body?.failedBoardNumbers?.length === 32,
+  `${r.status} ${dealerText.slice(0, 240)}`);
+check('E2. and the diagnostic names the dealer column, which is what production finally revealed',
+  dealerText.includes("value_too_long(Data too long for column 'dealer')"),
+  dealerText.slice(0, 300));
+check('E3. nothing landed, the header was removed, and nothing was published',
+  rows.tournaments.length === 0 && rows.tournament_boards.length === 0 && rows.tournament_attempts.length === 0
+    && !calls.data.some((c) => String(c.pathname).startsWith('/data/update/tournaments') && /status/.test(JSON.stringify(c.body ?? {}))),
+  `hdr=${rows.tournaments.length} boards=${rows.tournament_boards.length}`);
+
+resetVendor();
+VENDOR.dealerColumnChars = 1;
+await ask('POST', '/tournaments', { name: 'Verbatim check', visibility: 'private', boards: harBoards().slice(0, 4) });
+check('E4. NodeSend writes the dealer VERBATIM as the documented full name — no silent seat-code rewrite',
+  dealerBodies().length === 4 && dealerBodies().every((d) => ['North', 'East', 'South', 'West'].includes(d))
+    && !dealerBodies().some((d) => d.length === 1),
+  JSON.stringify(dealerBodies()));
+
+resetVendor();
+const goodImport = await ask('POST', '/tournaments', { name: 'Widened column', visibility: 'private', boards: harBoards().slice(0, 8) });
+const storedId = goodImport.body?.data?.id;
+const storedDealer = rows.tournament_boards[0]?.dealer;
+rows.tournament_boards[0].dealer = 'N';              // what a seat-code "fix" would leave behind
+const afterNormalize = await ask('GET', `/tournaments/${storedId}/boards`);
+check('E5. a stored one-character dealer makes the row unreadable to NodeSend itself, so normalization would corrupt, not fix',
+  goodImport.status === 200 && storedDealer === 'North' && afterNormalize.status >= 400
+    && String(afterNormalize.body?.error ?? '').includes('dealer'),
+  `stored=${storedDealer} read-back=${afterNormalize.status} ${JSON.stringify(afterNormalize.body).slice(0, 180)}`);
+rows.tournament_boards[0].dealer = storedDealer;
+
+resetVendor();
+const malformed = [];
+for (const bad of ['Z', 'N', 'n', 'NORTH', '', 'Northeast', 'north', null]) {
+  const res = await ask('POST', '/tournaments', {
+    name: 'Malformed dealer', visibility: 'private',
+    boards: [{ ...board(1), dealer: bad }]
+  });
+  malformed.push({ bad: JSON.stringify(bad), status: res.status, error: res.body?.error ?? null });
+}
+check('E6. dealer is validated strictly: no wrong-case, wrong-spelling or missing value is accepted, and none defaults to North',
+  malformed.every((m) => m.status === 400 && m.error === 'invalid_dealer')
+    && rows.tournaments.length === 0 && rows.tournament_boards.length === 0,
+  JSON.stringify(malformed));
+// Re-aimed, not weakened: an earlier version of this arm expected a padded "North " to be REFUSED. The
+// shipped route trims dealer at the input boundary (normalizeBoardInput) before validating, exactly as it
+// trims board_number — the documented rule that the stored identity and the addressed identity stay the
+// same string. So the subject is "padding cannot reach the column", and that is what is asserted here.
+resetVendor();
+const padded = await ask('POST', '/tournaments', {
+  name: 'Padded dealer', visibility: 'private',
+  boards: [{ ...board(1), dealer: '  North  ' }, { ...board(2), dealer: '\tEast\n' }]
+});
+check('E6b. a whitespace-padded dealer is trimmed at the boundary, so a padded value can never overflow the column',
+  padded.status === 200 && rows.tournament_boards.length === 2
+    && rows.tournament_boards.map((b) => b.dealer).join(',') === 'North,East',
+  `${padded.status} ${JSON.stringify(rows.tournament_boards.map((b) => b.dealer))}`);
+
+resetVendor();
+VENDOR.dealerColumnChars = 4;                       // 'East'/'West' fit, 'North'/'South' do not
+r = await ask('POST', '/tournaments', { name: 'Width four', visibility: 'private', boards: harBoards() });
+const northSouth = Array.from({ length: 32 }, (_, i) => String(i + 1)).filter((_n, i) => i % 4 === 0 || i % 4 === 2);
+check('E7. DERIVED bound: at width 4 exactly the 16 North/South boards fail, so production (32 failures) is at most 3 wide',
+  r.status === 422 && r.body?.failedBoardNumbers?.length === 16
+    && JSON.stringify([...r.body.failedBoardNumbers].sort((a, b) => Number(a) - Number(b))) === JSON.stringify(northSouth.sort((a, b) => Number(a) - Number(b)))
+    && /Data too long for column 'dealer'/.test(text(r)),
+  `failed=${JSON.stringify(r.body?.failedBoardNumbers)} ${text(r).slice(0, 200)}`);
+check('E7b. and the 16 boards that DID land were removed by cleanup, counted by re-reading storage',
+  /cleanup removed 16 board row\(s\)/.test(text(r)) && rows.tournament_boards.length === 0 && rows.tournaments.length === 0,
+  text(r).slice(-160));
+
+resetVendor();
+r = await ask('POST', '/tournaments', { name: 'Documented shape', visibility: 'private', boards: harBoards() });
+check('E8. THE DECISIVE CONTROL: the identical 32-board set imports cleanly at the DOCUMENTED varchar(8) — the code needs no change',
+  r.status === 200 && r.body?.data?.board_count === 32 && rows.tournament_boards.length === 32
+    && rows.tournament_boards.every((row) => ['North', 'East', 'South', 'West'].includes(row.dealer)),
+  `${r.status} stored=${rows.tournament_boards.length} ${text(r).slice(0, 160)}`);
+
+resetVendor();
+VENDOR.dealerColumnChars = 8;                       // dealer fixed as recommended…
+VENDOR.vulnerabilityColumnChars = 2;                // …but a sibling column left narrow
+r = await ask('POST', '/tournaments', { name: 'Second narrow column', visibility: 'private', boards: harBoards() });
+check('E9. widening dealer ALONE can uncover a second narrow column: vulnerability None/Both are 4 chars',
+  r.status === 422 && /Data too long for column 'vulnerability'/.test(text(r))
+    && r.body?.failedBoardNumbers?.length === 16 && rows.tournaments.length === 0,
+  text(r).slice(0, 260));
 check(`D20. the diagnostic stays a status message, not a paragraph, across all ${DISCLOSURE_CASES.length} shapes`,
   detailLengths.length === DISCLOSURE_CASES.length
     && detailLengths.every((n) => n > 0 && n < 700), `n=${detailLengths.length} max=${Math.max(...detailLengths)} min=${Math.min(...detailLengths)}`);
