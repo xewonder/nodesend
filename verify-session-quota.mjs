@@ -2678,6 +2678,149 @@ console.log = realLog;
   check('SA-18 the player gateway still refuses the credential table outright, with a table answer not a session one',
     (await fetch(`${B}/ncb/data/read/system_ai_credentials?limit=1`, { headers: { Authorization: 'Bearer tok-admin' } })).status === 403,
     'gateway prohibition unchanged');
+
+  /* ── SA-RT1…SA-RT5: the MASKED-CREDENTIAL ROUND TRIP ────────────────────────
+   * `GET /ai/system-config` is the only thing an administrator's browser is ever
+   * told about a stored credential: a reference state, a byte count and a shape
+   * boolean. These arms take EVERY string that route actually handed back — plus
+   * the mask forms a UI would render from it — and try to write each one back as
+   * `encryptedApiKey`.
+   *
+   * The property under test is that a value which left the server as METADATA can
+   * never come back as KEY MATERIAL. Every attempt must be refused BEFORE storage
+   * is touched, the stored ciphertext must be byte-identical afterwards and must
+   * still decrypt to the original secret, and neither the secret nor the
+   * ciphertext may appear in any response body or log line. A green here is what
+   * makes "the browser never sees the key" a measured fact rather than a design
+   * intention.
+   */
+  const BULLET = '\u2022';
+  const credRow = () => ncb.rows.system_ai_credentials.find((r) => String(r.id) === '19');
+  const cipherBefore = credRow()?.encrypted_api_key ?? '';
+  const decryptOwn = (cipher) => crypto.privateDecrypt(
+    { key: privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+    Buffer.from(String(cipher), 'base64')).toString('utf8');
+
+  // Every string the admin route returns, collected recursively so a nested
+  // `credential` object cannot hide a field from the round trip.
+  const stringsOf = (value, acc = []) => {
+    if (typeof value === 'string') acc.push(value);
+    else if (Array.isArray(value)) value.forEach((v) => stringsOf(v, acc));
+    else if (value && typeof value === 'object') Object.values(value).forEach((v) => stringsOf(v, acc));
+    return acc;
+  };
+
+  // Captured for THIS window only: the harness restores console.log above the
+  // System AI section, so a log-leak arm that relied on its capture would read
+  // whatever an earlier section left behind rather than these requests.
+  const saLogs = [];
+  const realSaLog = console.log, realSaInfo = console.info, realSaError = console.error, realSaWarn = console.warn;
+  const capture = (...a) => saLogs.push(a.map(String).join(' '));
+  console.log = (...a) => { capture(...a); realSaLog(...a); };
+  console.info = (...a) => { capture(...a); realSaInfo(...a); };
+  console.error = (...a) => { capture(...a); realSaError(...a); };
+  console.warn = (...a) => { capture(...a); realSaWarn(...a); };
+
+  const adminView = await SYS('/ai/system-config?usage=gameplay', { tok: 'tok-admin' });
+  const playerView = await SYS('/ai/system-status?usage=gameplay', { tok: 'tok-a' });
+  const returnedStrings = stringsOf(adminView.body);
+
+  const ACCEPTED_REFUSALS = ['bad_ciphertext', 'plaintext_provider_keys_are_not_accepted', 'nothing_to_update'];
+  const roundTrip = async (candidates) => {
+    const attempts = [];
+    for (const value of candidates) {
+      const r = await SYS('/ai/system-config', { tok: 'tok-admin', method: 'PUT', body: { usage: 'gameplay', encryptedApiKey: value } });
+      attempts.push({ value, status: r.status, error: r.body?.error ?? null, dataCalls: r.dataCalls });
+    }
+    return attempts;
+  };
+
+  const maskAttempts = await roundTrip(returnedStrings);
+  const displayAttempts = await roundTrip([
+    `${BULLET.repeat(12)}`, `sk-${BULLET.repeat(8)}`, '****', `${STORED_SECRET.slice(0, 4)}****`,
+    'saved', 'usable', 'savedNotTested', STORED_SECRET
+  ]);
+  const allAttempts = [...maskAttempts, ...displayAttempts];
+  const offenders = allAttempts.filter((a) => !(a.status === 400 && ACCEPTED_REFUSALS.includes(a.error) && a.dataCalls === 0));
+
+  check('SA-RT1 every string the admin route returned, written back as a key, is refused 400 with ZERO storage calls',
+    adminView.status === 200 && returnedStrings.length > 0 && maskAttempts.length === returnedStrings.length
+    && maskAttempts.every((a) => a.status === 400 && ACCEPTED_REFUSALS.includes(a.error) && a.dataCalls === 0),
+    JSON.stringify({ returned: returnedStrings.length, bad: maskAttempts.filter((a) => a.status !== 400 || a.dataCalls !== 0).slice(0, 4) }));
+
+  check('SA-RT2 a display mask — and the plaintext secret itself — can never be stored as a credential',
+    displayAttempts.every((a) => a.status === 400 && ACCEPTED_REFUSALS.includes(a.error) && a.dataCalls === 0)
+    && offenders.length === 0,
+    JSON.stringify({ attempts: allAttempts.length, offenders: offenders.slice(0, 4) }));
+
+  // The crisp statement of why the round trip cannot succeed: the browser was never
+  // handed the ciphertext, so it has nothing valid to send back.
+  check('SA-RT3 neither the plaintext secret nor the stored ciphertext is echoed to the browser or written to a log',
+    !returnedStrings.includes(cipherBefore)
+    && !JSON.stringify(adminView.body).includes(STORED_SECRET)
+    && !JSON.stringify(adminView.body).includes(cipherBefore)
+    && !JSON.stringify(playerView.body).includes(STORED_SECRET)
+    && !JSON.stringify(playerView.body).includes(cipherBefore)
+    && !saLogs.join('\n').includes(STORED_SECRET)
+    && !saLogs.join('\n').includes(cipherBefore),
+    JSON.stringify({
+      cipherEchoed: returnedStrings.includes(cipherBefore),
+      secretInAdminBody: JSON.stringify(adminView.body).includes(STORED_SECRET),
+      secretInPlayerBody: JSON.stringify(playerView.body).includes(STORED_SECRET),
+      logLines: saLogs.length,
+      // The metadata the screen IS allowed to have, named so a red says what changed.
+      credentialState: adminView.body?.credential?.state ?? null,
+      keyBytes: adminView.body?.credential?.keyBytes ?? null
+    }));
+
+  check('SA-RT4 after every round-trip attempt the stored ciphertext is byte-identical and still decrypts to the original secret',
+    credRow() !== undefined && credRow().encrypted_api_key === cipherBefore
+    && ncb.rows.system_ai_credentials.length === 1
+    && decryptOwn(credRow().encrypted_api_key) === STORED_SECRET,
+    JSON.stringify({
+      rows: ncb.rows.system_ai_credentials.length,
+      unchanged: credRow()?.encrypted_api_key === cipherBefore,
+      decryptsToSecret: (() => { try { return decryptOwn(credRow()?.encrypted_api_key) === STORED_SECRET; } catch { return false; } })()
+    }));
+
+  /* SA-RT5 closes the WRITE half of the browser path. SA-18 and verify-ncb-integration
+     9b2 prove a READ is refused; an attacker who could CREATE, UPDATE or DELETE the
+     * credential row would not need to read it. Each verb is attempted with a player
+     * token AND an administrator token, because the refusal must be a property of the
+     * TABLE and not of the caller's role — and the upstream store must never be
+     * consulted, so "the gateway refused it" stays distinct from "the store said no". */
+  const gatewayAttempts = [];
+  for (const tok of ['tok-a', 'tok-admin']) {
+    for (const [method, route] of [
+      ['GET', '/ncb/data/read/system_ai_credentials?limit=1'],
+      ['GET', '/ncb/data/read/system_ai_credentials/19'],
+      ['POST', '/ncb/data/create/system_ai_credentials'],
+      ['PUT', '/ncb/data/update/system_ai_credentials/19'],
+      ['DELETE', '/ncb/data/delete/system_ai_credentials/19']
+    ]) {
+      const at = ncb.requests.length;
+      const res = await fetch(`${B}${route}`, {
+        method,
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${tok}` },
+        ...(method === 'POST' || method === 'PUT'
+          ? { body: JSON.stringify({ provider: 'alibaba', endpoint: '', encrypted_api_key: enc('attacker-supplied-key') }) }
+          : {})
+      });
+      const payload = await res.json().catch(() => null);
+      const touches = ncb.requests.slice(at).filter((q) => String(q.pathname || '').includes('system_ai_credentials')).length;
+      gatewayAttempts.push({ tok, method, route, status: res.status, error: payload?.error ?? null, touches });
+    }
+  }
+  const gatewayOffenders = gatewayAttempts.filter((a) => !(a.status === 403 && a.error === 'table_not_allowed' && a.touches === 0));
+
+  check('SA-RT5 the browser cannot READ, CREATE, UPDATE or DELETE the credential table under ANY token, and the store is never consulted',
+    gatewayAttempts.length === 10 && gatewayOffenders.length === 0
+    // The row the attacker tried to write must not exist, and the real one must be untouched.
+    && ncb.rows.system_ai_credentials.length === 1
+    && ncb.rows.system_ai_credentials.every((r) => r.encrypted_api_key !== enc('attacker-supplied-key')),
+    JSON.stringify({ attempts: gatewayAttempts.length, offenders: gatewayOffenders.slice(0, 5), rows: ncb.rows.system_ai_credentials.length }));
+
+  console.log = realSaLog; console.info = realSaInfo; console.error = realSaError; console.warn = realSaWarn;
 }
 
 /* ── SERVER-SIDE USE — /ai/chat resolves the System AI credential itself ────
