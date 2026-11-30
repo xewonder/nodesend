@@ -3716,7 +3716,33 @@ function systemAiEndpointDecision(provider, endpoint) {
 
 async function resolveSystemAiAuthority(req, config) {
   const source = await resolveUserAiSource(req, req.bridgeUser?.id);
-  if (source?.aiSource !== AI_SOURCE_SYSTEM || source.reason) return { system: false, reason: source?.reason ?? null };
+  /* WHO MAY LEAVE THE SYSTEM PATH, and it is exactly one case: a stored, literal `user`. Every other
+     resolution — a recorded `system`, NO settings row at all, a NULL or unrecognised value, duplicate
+     rows, an unreadable settings table, no identity — is System AI, because that is the application's
+     own default and not an invention here: Greta's `normalizeAiSource` maps anything that is not
+     literally 'user' to 'system', its `isSystemAiUser` treats a missing row as System AI, and its
+     settings writer stores the literal 'system'. The shape this replaces returned `system: false` for
+     all of them on the strength of `source.reason` merely being SET, which handed a brand-new account
+     — one with no settings row yet — the caller's own provider key on a deployment that had just
+     mandated System AI, silently and while the quota ledger billed it as System. That divergence is
+     the defect this branch closes.
+
+     The legacy degradation survives exactly where it belongs. With `SYSTEM_AI_REQUIRED` unset, a
+     missing or ambiguous setting still falls through to the caller's credential, because refusing
+     there would break every installation that never adopted System AI — an unconfigured deployment
+     must degrade, not refuse. Under the flag, ambiguity resolves toward the SYSTEM configuration and
+     any failure to read it is refused with its own named code, never toward a personal key.
+
+     Nothing on this branch is client-supplied: `source` is a storage read of `user_settings.ai_source`
+     scoped to the id the SESSION resolved, so a header, a body field or a forged `usage` cannot move
+     it. The one thing a caller does choose — the usage scope — is validated below and cannot select
+     its way out of this decision. */
+  if (source?.aiSource === AI_SOURCE_OWN) return { system: false, reason: null };
+  if (source?.reason && !systemAiRequired()) return { system: false, reason: source.reason };
+  // Observable, because "the default was applied" is a billing fact an operator must be able to see:
+  // this account had no usable recorded choice and was served as System AI anyway. Sanitized sink, id
+  // and reason only, and it is the same event shape the legacy branch below already emits.
+  if (source?.reason) safeEvent("system_ai_default_applied", { reason: source.reason, userId: req.bridgeUser?.id ?? null });
   const rawUsage = config?.usage;
   const blank = rawUsage === undefined || rawUsage === null || String(rawUsage).trim() === '';
   // A missing usage is the deployment-skew case (the shipped bundle predates the field) and falls

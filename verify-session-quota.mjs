@@ -2937,13 +2937,28 @@ console.log = realLog;
     onConfigured.status === 200 && onConfigured.sentCount === 1 && onConfigured.lastAuth === `Bearer ${GK}`,
     `${onConfigured.status} ${onConfigured.error} auth=${onConfigured.lastAuth.slice(0, 24)}`);
 
-  // SR-5: legacy is preserved for the requests that never selected System AI — no recorded choice at all.
+  // SR-5: THE NEW-ACCOUNT GUARD. This arm pinned the defect until 2026-11-30: an account with no
+  // user_settings row was routed onto the caller's OWN credential even under the flag, because the
+  // authority read "a reason was recorded" as "not System AI". Greta's default for a missing row is
+  // System AI (normalizeAiSource / isSystemAiUser), so a brand-new account IS a System AI account and
+  // must be refused rather than silently billed to a key the deployment never approved. The rollback
+  // state keeps its own arm below, so the correction is measured against BOTH rules.
   ncb.rows.system_ai_config = [];
   setAiSource('101', null);
+  const personalBeforeSR5 = world.providerRequests.filter((q) => String(q.auth).includes(PERSONAL)).length;
   const onNoChoice = await withRequired('1', () => CHAT2({ usage: 'gameplay', extra: { encryptedApiKey: enc(PERSONAL) } }));
-  check('SR-5 an account with NO recorded ai_source still takes the legacy path under SYSTEM_AI_REQUIRED=1 (never opted in, never refused)',
-    onNoChoice.status === 200 && onNoChoice.lastAuth === `Bearer ${PERSONAL}`,
-    `${onNoChoice.status} ${onNoChoice.error} auth=${onNoChoice.lastAuth.slice(0, 22)}`);
+  check('SR-5 an account with NO user_settings row is REFUSED under SYSTEM_AI_REQUIRED=1 — the app default is System AI, so it cannot fall back to the caller key',
+    onNoChoice.status === 503 && onNoChoice.error === 'system_ai_required_config_missing'
+    && onNoChoice.sentCount === 0 && onNoChoice.providerCalls === 0 && onNoChoice.charged === 0
+    && world.providerRequests.filter((q) => String(q.auth).includes(PERSONAL)).length === personalBeforeSR5,
+    `${onNoChoice.status} ${onNoChoice.error} sent=${onNoChoice.sentCount} charged=${onNoChoice.charged}`);
+
+  // SR-5b: the SAME request with the flag unset keeps the pre-feature path. An installation that never
+  // adopted System AI must degrade rather than refuse — this is the half the correction must not break.
+  const offNoChoice = await withRequired(null, () => CHAT2({ usage: 'gameplay', extra: { encryptedApiKey: enc(PERSONAL) } }));
+  check('SR-5b the same settings-less account with the flag UNSET keeps the legacy path (unconfigured deployments degrade, they do not refuse)',
+    offNoChoice.status === 200 && offNoChoice.lastAuth === `Bearer ${PERSONAL}`,
+    `${offNoChoice.status} auth=${offNoChoice.lastAuth.slice(0, 22)}`);
   ncb.rows.system_ai_config = hiddenRows;
   setAiSource('101', 'system');
 
@@ -2972,6 +2987,127 @@ console.log = realLog;
     && healthOn.systemAi?.channelConfigured === true
     && !JSON.stringify(healthOn.systemAi).includes('system_ai_config'),
     JSON.stringify({ off: healthOff.systemAi, on: healthOn.systemAi }));
+  /* ── SR-8…SR-14: EVERY WAY ai_source CAN FAIL TO SAY "user" ─────────────────
+   * The P0 defect was one condition — `|| source.reason` — and it fired for all of these. Each is
+   * enumerated rather than sampled, because "a missing row is covered" says nothing about a NULL
+   * column, a typo, or two rows. Under the flag every one resolves toward the SYSTEM configuration;
+   * none may dispatch or charge a personal key. SR-14 is the aggregate, and it is the falsifiable
+   * one: across the whole block the personal-key dispatch count must not move.
+   */
+  const personalDispatchCount = () => world.providerRequests.filter((q) => String(q.auth).includes(PERSONAL)).length;
+  const guardBaseline = personalDispatchCount();
+  const seedSettings = (rows) => { ncb.rows.user_settings = rows; mod.resetAiSourceCache('101'); };
+
+  // SR-8: a row that EXISTS but does not say a literal 'user'. Config hidden, so the only question is
+  // which way the ambiguity resolves: toward a named 503, or toward the caller's own key.
+  const ambiguous = [
+    ['null', [{ id: 901, user_id: 101, ai_source: null }]],
+    ['blank', [{ id: 901, user_id: 101, ai_source: '' }]],
+    ['unrecognised', [{ id: 901, user_id: 101, ai_source: 'banana' }]],
+    // Two rows, one of which says 'user'. Ambiguity must never exempt: picking the flattering row is
+    // how a billing guard becomes a suggestion.
+    ['duplicate', [{ id: 901, user_id: 101, ai_source: 'user' }, { id: 902, user_id: 101, ai_source: 'system' }]]
+  ];
+  for (const [label, rows] of ambiguous) {
+    seedUse();
+    ncb.rows.system_ai_config = [];
+    seedSettings(rows);
+    const before = personalDispatchCount();
+    const r = await withRequired('1', () => CHAT2({ usage: 'gameplay', extra: { encryptedApiKey: enc(PERSONAL) } }));
+    check(`SR-8.${label} a ${label} ai_source is refused under the flag, with no dispatch and no charge`,
+      r.status === 503 && r.error === 'system_ai_required_config_missing'
+      && r.sentCount === 0 && r.providerCalls === 0 && r.charged === 0 && personalDispatchCount() === before,
+      `${r.status}/${r.error} sent=${r.sentCount} charged=${r.charged}`);
+    // And the same value with the flag UNSET still degrades to the caller's credential.
+    seedUse();
+    ncb.rows.system_ai_config = [];
+    seedSettings(rows);
+    const off = await withRequired(null, () => CHAT2({ usage: 'gameplay', extra: { encryptedApiKey: enc(PERSONAL) } }));
+    check(`SR-8.${label}.off the same ${label} ai_source with the flag UNSET keeps the legacy path`,
+      off.status === 200 && off.lastAuth === `Bearer ${PERSONAL}`,
+      `${off.status} auth=${off.lastAuth.slice(0, 22)}`);
+  }
+
+  // SR-9: an UNREADABLE settings table. The failure must not become a personal-key dispatch: with a
+  // readable configuration the System key pays, and with an unreadable one the call is refused.
+  seedUse();
+  setAiSource('101', 'system');
+  ncb.fault = 'settings_read_fail';
+  const readFailConfigured = await withRequired('1', () => CHAT2({ usage: 'gameplay' }));
+  check('SR-9 a settings read failure with a readable configuration still runs on the SYSTEM credential, never the caller key',
+    readFailConfigured.status === 200 && readFailConfigured.lastAuth === `Bearer ${GK}` && readFailConfigured.sentCount === 1,
+    `${readFailConfigured.status} auth=${readFailConfigured.lastAuth.slice(0, 26)}`);
+  ncb.rows.system_ai_config = [];
+  const readFailHidden = await withRequired('1', () => CHAT2({ usage: 'gameplay', extra: { encryptedApiKey: enc(PERSONAL) } }));
+  check('SR-9b a settings read failure with NO readable configuration is refused, not served personally',
+    readFailHidden.status === 503 && readFailHidden.error === 'system_ai_required_config_missing'
+    && readFailHidden.sentCount === 0 && readFailHidden.charged === 0,
+    `${readFailHidden.status}/${readFailHidden.error} sent=${readFailHidden.sentCount}`);
+  ncb.fault = null;
+
+  // SR-10: EXPLICIT PERSONAL AI keeps working. This is the compatibility half of the correction: the
+  // guard narrows ambiguity, it does not confiscate a choice the account actually made and stored.
+  seedUse();
+  setAiSource('101', 'user');
+  const ownChoice = await withRequired('1', () => CHAT2({ usage: 'gameplay', extra: { encryptedApiKey: enc(PERSONAL) } }));
+  check('SR-10 an account whose stored ai_source is literally user still runs on its OWN credential under the flag',
+    ownChoice.status === 200 && ownChoice.lastAuth === `Bearer ${PERSONAL}` && ownChoice.sentCount === 1,
+    `${ownChoice.status} auth=${ownChoice.lastAuth.slice(0, 24)}`);
+  const ownQuotaRes = await fetch(`${B}/ai/quota/status?user_id=101`, AUTH('tok-admin'));
+  const ownQuota = await ownQuotaRes.json().catch(() => null);
+  check('SR-10b that personal call is still outside the System ledger (quotaApplies false, unchanged behaviour)',
+    ownQuotaRes.status === 200 && ownQuota?.aiSource === 'user' && ownQuota?.quotaApplies === false,
+    JSON.stringify({ s: ownQuotaRes.status, a: ownQuota?.aiSource, q: ownQuota?.quotaApplies }));
+
+  // SR-11: BOTH scopes. A settings-less account under the flag with a readable configuration lands on
+  // that scope's own system credential — proving the default routes to System rather than to personal.
+  for (const [scope, model, key] of [['gameplay', GM, GK], ['tutor', TM, TK]]) {
+    seedUse();
+    setAiSource('101', null);
+    const r = await withRequired('1', () => CHAT2({ usage: scope, model, extra: { encryptedApiKey: enc(PERSONAL) } }));
+    check(`SR-11.${scope} a settings-less account under the flag runs on the SYSTEM ${scope} credential, not the caller key`,
+      r.status === 200 && r.sentCount === 1 && r.lastAuth === `Bearer ${key}` && r.charged === 1,
+      `${r.status} auth=${r.lastAuth.slice(0, 26)} charged=${r.charged}`);
+    ncb.rows.system_ai_config = [];
+    const hidden = await withRequired('1', () => CHAT2({ usage: scope, model, extra: { encryptedApiKey: enc(PERSONAL) } }));
+    check(`SR-11.${scope}.hidden the same ${scope} request with no readable configuration is refused with zero dispatch`,
+      hidden.status === 503 && hidden.error === 'system_ai_required_config_missing'
+      && hidden.sentCount === 0 && hidden.charged === 0,
+      `${hidden.status}/${hidden.error} sent=${hidden.sentCount}`);
+    ncb.rows.system_ai_config = hiddenRows;
+  }
+
+  // SR-12: case and padding. ' SYSTEM ' is a recorded System choice, not an ambiguity, and must take
+  // the same path as the exact literal — otherwise a trimmed value would be a second rule.
+  seedUse();
+  seedSettings([{ id: 901, user_id: 101, ai_source: ' SYSTEM ' }]);
+  const padded = await withRequired('1', () => CHAT2({ usage: 'gameplay', extra: { encryptedApiKey: enc(PERSONAL) } }));
+  check('SR-12 a padded or upper-case system value is the recorded System choice and runs on the system credential',
+    padded.status === 200 && padded.lastAuth === `Bearer ${GK}`,
+    `${padded.status} auth=${padded.lastAuth.slice(0, 26)}`);
+
+  // SR-13: an inaccessible SYSTEM credential is refused for a settings-less account too — the new
+  // default must inherit every existing refusal rather than finding a new way through.
+  seedUse();
+  setAiSource('101', null);
+  ncb.denyCredentialReads = true;
+  const deniedDefault = await withRequired('1', () => CHAT2({ usage: 'gameplay', extra: { encryptedApiKey: enc(PERSONAL) } }));
+  ncb.denyCredentialReads = false;
+  check('SR-13 a settings-less account facing an inaccessible system credential is refused with its own code, never served personally',
+    deniedDefault.status === 503 && deniedDefault.error === 'system_ai_credential_inaccessible'
+    && deniedDefault.sentCount === 0 && deniedDefault.charged === 0,
+    `${deniedDefault.status}/${deniedDefault.error} sent=${deniedDefault.sentCount}`);
+
+  // SR-14: the aggregate. SR-10 above legitimately dispatched the personal key (an explicit choice),
+  // so the count is compared against the baseline plus exactly those authorized dispatches.
+  seedUse();
+  setAiSource('101', 'system');
+  ncb.rows.system_ai_config = hiddenRows;
+  const authorizedPersonal = 1 + ambiguous.length; // SR-10 plus one per SR-8.*.off arm
+  check('SR-14 across the whole guard block the ONLY personal-key dispatches were the explicitly authorized ones',
+    personalDispatchCount() - guardBaseline === authorizedPersonal,
+    `personal dispatches ${guardBaseline} -> ${personalDispatchCount()} (authorized=${authorizedPersonal})`);
+
   /* ── SE — THE PROVIDER ENDPOINT ─────────────────────────────────────────────
    * The live failure this section exists for: both production scopes stored an empty `endpoint`
    * (`endpointSet:false`), so /ai/chat answered 400 "Alibaba baseUrl is required" and the administrator's
