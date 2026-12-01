@@ -1,0 +1,698 @@
+/*
+ * SYSTEM AI OWNERSHIP + PRIVATE-RLS MIGRATION GATE
+ *
+ *   node verify-system-ai-ownership.mjs
+ *
+ * Offline. No live NCB, no provider call, no paid request, no secret read. `globalThis.fetch` is
+ * replaced by two in-process fakes and ANY other outbound URL fails the run instead of leaving it.
+ *
+ * WHAT IT DECIDES. `system_ai_config` and `system_ai_credentials` are `shared_readwrite` today and
+ * their rows are stamped to an account that is not the NodeSend service account. The migration under
+ * review transfers the two live configurations and the two credentials they reference to the service
+ * account, then restricts row-level security to `private`. This gate answers the eight questions that
+ * have to be settled from source BEFORE that runs, by executing the shipped modules against a fake
+ * storage that reproduces the measured vendor semantics:
+ *
+ *   • an unfiltered LIST read of `system_ai_config` answers HTTP 200 with only the rows the session
+ *     can see — so under `private` a blind read is byte-identical to "nothing is configured";
+ *   • a PRIMARY-KEY read is the only presence oracle, and a row the session cannot see answers 404;
+ *   • an authenticated INSERT auto-stamps `user_id` with the writing session's own id
+ *     (owner-verified live on a scratch table, 2026-11-17);
+ *   • ownership moves by SQL `UPDATE` of `user_id` (same source).
+ *
+ * EVIDENCE KINDS, labelled per arm because they are not equally strong:
+ *   [EXEC]   runs shipped code (ncb/systemAiCredentials.js, and bridge.js's own exported credential
+ *            resolver/encryptor) against the fake storage.
+ *   [SRC]    reads the shipped source for a property that cannot be executed without live
+ *            credentials. Source-verified is never reported as measured.
+ *   [GAP]    a fact this repo cannot prove locally. Printed, not passed.
+ *
+ * The vendor's exact answer to a WRITE against a row hidden by `private` RLS is NOT known here, so
+ * the fake models all three candidates (403, 404, acknowledged-noop) and the arm asserts the module
+ * fails closed under each rather than assuming one.
+ */
+import { createRequire } from 'node:module';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+
+// ── identities. These are public NCB user ids, not credentials. ──────────────────────────────────
+const SVC = '0DWBJlKLr8RwzhTQJAbFg0wtLjtrd2bq'; // clubs@bridgemind.app — the relay's privileged account
+const ORIGINAL = 'some-other-ncb-account-id';   // who the System AI rows are stamped to today
+const PLAYER = '101';
+const FOREIGN_PLAYER = '202';
+
+const CFG = 'system_ai_config';
+const CRED = 'system_ai_credentials';
+const PERSONAL = 'ai_provider_credentials_1770000000';
+
+// ── the relay's key material: ephemeral, generated here, never read from the deployment ──────────
+const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+process.env.NODESEND_PRIVATE_KEY_B64 = Buffer.from(privateKey.export({ type: 'pkcs1', format: 'pem' })).toString('base64');
+process.env.BRIDGE_API_KEY = 'ownership-gate-bridge-key';
+process.env.NCB_PROXY_BASE = 'https://ncb.test.invalid';
+process.env.NCB_INSTANCE = '55954_bridgemind';
+
+const results = [];
+const gaps = [];
+const check = (id, pass, detail = '') => {
+  results.push({ id, pass: !!pass, detail });
+  console.log(`${pass ? 'PASS' : 'FAIL'}  ${id}${detail ? `   [${String(detail).slice(0, 200)}]` : ''}`);
+};
+const gap = (id, text) => { gaps.push({ id, text }); console.log(`GAP   ${id}   ${text}`); };
+
+// ── FAKE 1: the personal-credential table, addressed with a CALLER's bearer ──────────────────────
+// Owner-aware, so `private` is modelled as the vendor applying `user_id = session_user` itself and
+// `shared_readwrite` as the vendor applying nothing at all.
+const personal = {
+  policy: 'shared_readwrite',
+  rows: [],
+  calls: [],
+  sessions: { 'tok-player': PLAYER, 'tok-foreign': FOREIGN_PLAYER },
+  nextId: 500
+};
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+// `buildNcbUrl` appends the Instance parameter to every data call, and the gateway reserves a handful
+// of other query names. None is a column, so none may be applied as a row filter.
+const RESERVED_QUERY = new Set(['instance', 'key', 'token', 'limit', 'offset', 'order', 'sort', 'page']);
+
+function personalStore(url, init = {}) {
+  const { pathname, searchParams } = new URL(url);
+  const method = String(init?.method || 'GET').toUpperCase();
+  const auth = String(init?.headers?.Authorization || init?.headers?.authorization || '');
+  const bearer = auth.replace(/^Bearer\s+/, '');
+  const sessionUser = personal.sessions[bearer] ?? null;
+  const body = init?.body ? JSON.parse(init.body) : null;
+  personal.calls.push({ pathname, full: String(url), method, bearer, body });
+  const [, , verb, table, rawId] = pathname.split('/'); // '' 'data' 'read' <table> [id]
+  if (verb !== 'read' && verb !== 'create' && verb !== 'update' && verb !== 'delete') return json({ status: 'error', message: 'unknown route' }, 404);
+  if (table !== PERSONAL) return json({ status: 'error', message: 'table not allowed' }, 403);
+  const canSee = (row) => personal.policy !== 'private' || String(row.user_id) === String(sessionUser);
+
+  if (verb === 'read') {
+    let rows = personal.rows.filter(canSee);
+    for (const [k, v] of searchParams.entries()) {
+      if (RESERVED_QUERY.has(String(k).toLowerCase())) continue;
+      rows = rows.filter((r) => String(r[k] ?? '') === String(v));
+    }
+    return json({ status: 'success', data: rows });
+  }
+  if (verb === 'create') {
+    // The vendor auto-stamps the writer; a body-supplied user_id is recorded so the arm can assert
+    // what the RELAY sent, which is the half this repo controls.
+    const row = { id: String(personal.nextId++), ...body, user_id: body?.user_id ?? sessionUser };
+    personal.rows.push(row);
+    return json({ status: 'success', data: { ...row } }, 201);
+  }
+  const row = personal.rows.find((r) => String(r.id) === String(rawId));
+  if (!row || !canSee(row)) return json({ status: 'error', message: 'not found' }, 404);
+  if (verb === 'delete') {
+    personal.rows = personal.rows.filter((r) => r !== row);
+    return json({ status: 'success', data: [] });
+  }
+  Object.assign(row, body);
+  return json({ status: 'success', data: { ...row } });
+}
+
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  const u = String(url);
+  if (u.startsWith('https://ncb.test.invalid')) return personalStore(u, init);
+  if (typeof realFetch === 'function' && u.startsWith('file:')) return realFetch(u, init);
+  throw new Error(`harness refused an unexpected outbound request to ${u}`);
+};
+
+// ── the shipped code under test ─────────────────────────────────────────────────────────────────
+const bridge = require(path.join(ROOT, 'bridge.js'));
+const { createSystemAiCredentials, CATEGORY } = require(path.join(ROOT, 'ncb', 'systemAiCredentials.js'));
+
+// The REAL relay encryptor and the REAL relay decryptor, both from bridge.js's own exports. The
+// decryptor is not exported by name, so it is reached the way the chat path reaches it: an inline
+// ciphertext and no credential id. `storedValueIsCiphertext` is the same decryptor as a boolean.
+const encrypt = (plain) => bridge.encryptProviderApiKeyLocal(plain);
+const decryptReal = async (cipher) => bridge.resolveRequestApiKey({}, { encryptedApiKey: cipher });
+const realDecryptorAccepts = (cipher) => bridge.storedValueIsCiphertext(cipher);
+
+// ── FAKE 2: the two System AI tables, addressed with the PRIVILEGED account ──────────────────────
+function makeSystemStore(seed = {}) {
+  const state = {
+    policy: seed.policy ?? 'shared_readwrite',
+    // What the vendor does to a WRITE against a row the session cannot see. Unknown locally, so it
+    // is a knob: 'forbidden' (403), 'notfound' (404), 'noop' (acknowledged, nothing changed).
+    hiddenWrite: seed.hiddenWrite ?? 'forbidden',
+    configs: (seed.configs ?? []).map((r) => ({ ...r })),
+    creds: (seed.creds ?? []).map((r) => ({ ...r })),
+    calls: [],
+    nextId: seed.nextId ?? 100
+  };
+  const visible = (row) => state.policy !== 'private' || String(row.user_id) === SVC;
+  const ok = (body, httpStatus = 200) => ({ ok: true, body, httpStatus });
+  const bad = (reason, httpStatus) => ({ ok: false, reason, httpStatus });
+  const table = (name) => (name === CFG ? state.configs : name === CRED ? state.creds : null);
+
+  const account = {
+    configured: true,
+    state,
+    // The migration's own operation, modelled as the SQL UPDATE the owner already verified live:
+    // re-stamp `user_id`. Nothing else about a row changes.
+    transfer(ids, to = SVC) {
+      const wanted = ids.map(String);
+      let moved = 0;
+      for (const list of [state.configs, state.creds]) {
+        for (const row of list) if (wanted.includes(String(row.id))) { row.user_id = to; moved += 1; }
+      }
+      return moved;
+    },
+    async request(spec) {
+      const method = spec.method ?? 'GET';
+      const [verb, name, rawId] = String(spec.path).split('?')[0].split('/');
+      const id = rawId === undefined ? null : decodeURIComponent(rawId);
+      state.calls.push({ verb, table: name, id, method, body: spec.body ?? null });
+      if (spec.group !== 'data') return bad('club_account_route_missing', 404);
+      const rows = table(name);
+      if (!rows) return bad('club_account_route_missing', 404);
+
+      if (method === 'GET') {
+        if (id === null) return ok({ status: 'success', data: rows.filter(visible).map((r) => ({ ...r })) });
+        const row = rows.find((r) => String(r.id) === String(id));
+        // A row hidden by `private` is not "absent" to the vendor's policy layer, but it is to this
+        // session: the primary-key route answers 404, which is the LOUD half of the asymmetry.
+        if (!row || !visible(row)) return bad('not_found', 404);
+        return ok({ status: 'success', data: { ...row } }); // the PK OBJECT shape, not an array
+      }
+      if (method === 'POST') {
+        const row = { id: String(state.nextId++), ...(spec.body ?? {}), user_id: SVC }; // INSERT auto-stamps
+        rows.push(row);
+        return ok({ status: 'success', data: { ...row } }, 201);
+      }
+      const row = rows.find((r) => String(r.id) === String(id));
+      if (!row) return bad('not_found', 404);
+      if (!visible(row)) {
+        if (state.hiddenWrite === 'forbidden') return bad('club_account_forbidden', 403);
+        if (state.hiddenWrite === 'notfound') return bad('not_found', 404);
+        return ok({ status: 'success', data: { ...row } }); // acknowledged, nothing changed
+      }
+      if (method === 'DELETE') {
+        const i = rows.indexOf(row);
+        rows.splice(i, 1);
+        return ok({ status: 'success', data: [] });
+      }
+      Object.assign(row, spec.body ?? {});
+      return ok({ status: 'success', data: { ...row } });
+    }
+  };
+  return account;
+}
+
+// The sanitized audit sink is captured, not discarded: which repair path the module believes it took
+// is a fact this gate asserts rather than infers from the returned category.
+const svcFor = (store) => {
+  const events = [];
+  const svc = createSystemAiCredentials({ account: store, decrypt: (c) => decryptSync(c), event: (name, detail) => events.push({ name, detail }) });
+  svc.events = events;
+  return svc;
+};
+
+/* The module's decryptor is SYNCHRONOUS by contract (`if (!decrypt(stored))`), so the harness cannot
+   hand it the async bridge export. It is restated here with the same scheme and the same env-supplied
+   key, and CROSS-CHECKED against the real one in arm OWN-3: for every ciphertext this gate stores,
+   bridge.js's own `storedValueIsCiphertext` must agree and bridge.js's own decryptor must return the
+   same plaintext. A disagreement fails the run. */
+const CIPHER_PLAINTEXTS = new Map();
+function decryptSync(cipher) {
+  const encoded = String(cipher ?? '').trim();
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) throw new Error('not base64');
+  const plain = crypto.privateDecrypt(
+    { key: privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+    Buffer.from(encoded, 'base64')
+  ).toString('utf8').trim();
+  if (!plain) throw new Error('empty');
+  return plain;
+}
+// A key this relay produced, recorded so OWN-3 can cross-check it against the real decryptor.
+const seal = (plain) => { const c = encrypt(plain); CIPHER_PLAINTEXTS.set(c, plain); return c; };
+
+const KEY_GAMEPLAY = 'sk-system-gameplay-should-never-be-logged';
+const KEY_TUTOR = 'sk-system-tutor-should-never-be-logged';
+const KEY_ROTATED = 'sk-system-rotated-should-never-be-logged';
+const C_GAMEPLAY = seal(KEY_GAMEPLAY);
+const C_TUTOR = seal(KEY_TUTOR);
+const C_ROTATED = seal(KEY_ROTATED);
+const ALIBABA = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
+
+// The live shape: two configurations referencing credential 19 and 20, plus twelve unreferenced rows.
+const liveSeed = (owner = ORIGINAL, policy = 'shared_readwrite') => ({
+  policy,
+  configs: [
+    { id: '1', usage_scope: 'gameplay', enabled: 1, provider: 'alibaba', model: 'qwen3-max', endpoint: ALIBABA, credential_id: '19', parameter_overrides: JSON.stringify({ decisionEngine: 'ai' }), user_id: owner },
+    { id: '2', usage_scope: 'tutor', enabled: 1, provider: 'alibaba', model: 'qwen3-flash', endpoint: ALIBABA, credential_id: '20', parameter_overrides: null, user_id: owner }
+  ],
+  creds: [
+    { id: '19', provider: 'alibaba', endpoint: ALIBABA, encrypted_api_key: C_GAMEPLAY, user_id: owner },
+    { id: '20', provider: 'alibaba', endpoint: ALIBABA, encrypted_api_key: C_TUTOR, user_id: owner },
+    ...Array.from({ length: 12 }, (_, i) => ({
+      id: String(21 + i), provider: 'alibaba', endpoint: '', encrypted_api_key: seal(`sk-orphan-${i}`), user_id: owner
+    }))
+  ],
+  nextId: 200
+});
+
+const credentialIdsTouched = (store) => [...new Set(
+  store.state.calls.filter((c) => c.table === CRED && c.id).map((c) => String(c.id))
+)].sort((a, b) => Number(a) - Number(b));
+
+console.log('\n── OWN: is encryption tied to the row owner? ─────────────────────────────────');
+{
+  // Pre-transfer state: rows stamped to the ORIGINAL owner, policy still shared_readwrite.
+  const store = makeSystemStore(liveSeed(ORIGINAL));
+  const svc = svcFor(store);
+  const before = await svc.resolve('gameplay');
+  check('OWN-1 [EXEC] the configuration resolves while its rows are owned by somebody else (today\'s state)',
+    before.ok === true && before.apiKey === KEY_GAMEPLAY && before.credentialId === '19',
+    `ok=${before.ok} category=${before.category ?? ''} key matches=${before.apiKey === KEY_GAMEPLAY}`);
+
+  // The migration: re-stamp the two configurations and the two credentials they reference.
+  const moved = store.transfer(['1', '2', '19', '20']);
+  const after = await svc.resolve('gameplay');
+  const afterTutor = await svc.resolve('tutor');
+  check('OWN-2 [EXEC] after the ownership transfer the SAME ciphertext resolves to the SAME key',
+    moved === 4 && after.ok === true && after.apiKey === before.apiKey && after.apiKey === KEY_GAMEPLAY
+    && afterTutor.ok === true && afterTutor.apiKey === KEY_TUTOR,
+    `rows moved=${moved} gameplay unchanged=${after.apiKey === before.apiKey} tutor ok=${afterTutor.ok}`);
+
+  // The cross-check that makes the restated decryptor admissible: bridge.js's OWN decryptor agrees.
+  let realAgrees = true;
+  const detail = [];
+  for (const [cipher, plain] of CIPHER_PLAINTEXTS) {
+    const accepted = realDecryptorAccepts(cipher);
+    const got = await decryptReal(cipher).catch(() => null);
+    if (!accepted || got !== plain) { realAgrees = false; detail.push(`${plain.slice(0, 12)}:accepted=${accepted},got=${got === plain}`); }
+  }
+  check('OWN-3 [EXEC] bridge.js\'s OWN decryptor accepts every stored ciphertext and returns the same plaintext — the harness decryptor is not a second scheme',
+    realAgrees, detail.join(' ') || `${CIPHER_PLAINTEXTS.size} ciphertexts cross-checked`);
+
+  // The owner column is declared and never consulted: resolution is a function of the ciphertext alone.
+  const src = fs.readFileSync(path.join(ROOT, 'ncb', 'systemAiCredentials.js'), 'utf8');
+  const ownerRefs = (src.match(/COLUMNS\.credentials\.owner/g) || []).length;
+  const userIdRefs = (src.match(/user_id/g) || []).length;
+  check('OWN-4 [SRC] the resolver declares the owner column but never reads it — no branch, filter or comparison uses it',
+    ownerRefs === 0 && userIdRefs === 1 && /owner: 'user_id'/.test(src),
+    `COLUMNS.credentials.owner dereferences=${ownerRefs} user_id occurrences=${userIdRefs} (the column map alone)`);
+
+  // Decryption takes one argument. Proven by the shipped chat-path resolver, not by reading it.
+  const plain = await decryptReal(C_GAMEPLAY);
+  check('OWN-5 [EXEC] the relay decryptor is called with the ciphertext and nothing else — no row, no owner, no session',
+    plain === KEY_GAMEPLAY && /function decryptProviderApiKey\(encryptedApiKey\)/.test(fs.readFileSync(path.join(ROOT, 'bridge.js'), 'utf8'))
+    && /key: getNodeSendPrivateKey\(\)/.test(fs.readFileSync(path.join(ROOT, 'bridge.js'), 'utf8')),
+    'decryptProviderApiKey(encryptedApiKey) → crypto.privateDecrypt({ key: getNodeSendPrivateKey() })');
+}
+
+console.log('\n── BLIND: what private RLS does BEFORE the transfer ──────────────────────────');
+{
+  // Flip the policy first and leave the rows stamped to the original owner: the migration's worst
+  // ordering. The configuration list read goes blind.
+  const store = makeSystemStore(liveSeed(ORIGINAL, 'private'));
+  const svc = svcFor(store);
+  const blind = await svc.resolve('gameplay');
+  const neverConfigured = makeSystemStore({ configs: [], creds: [] });
+  const empty = await svcFor(neverConfigured).resolve('gameplay');
+  check('BLIND-1 [EXEC] a hidden configuration row is config_absent — BYTE-IDENTICAL to an installation that never configured System AI',
+    blind.ok === false && blind.category === CATEGORY.CONFIG_ABSENT
+    && empty.category === CATEGORY.CONFIG_ABSENT && blind.detail === empty.detail,
+    `blind=${blind.category} empty=${empty.category} same detail=${blind.detail === empty.detail}`);
+
+  // The loud half: the configuration is visible, the credential it references is not.
+  const half = makeSystemStore(liveSeed(ORIGINAL, 'private'));
+  half.transfer(['1', '2']); // configs transferred, credentials NOT
+  const loud = await svcFor(half).resolve('gameplay');
+  check('BLIND-2 [EXEC] a hidden CREDENTIAL is loud, not silent: credential_absent, which the relay maps to a 503 and never to a fallback',
+    loud.ok === false && loud.category === CATEGORY.CREDENTIAL_ABSENT,
+    `category=${loud.category}`);
+  const bridgeSrc = fs.readFileSync(path.join(ROOT, 'bridge.js'), 'utf8');
+  check('BLIND-3 [SRC] that category is mapped to 503 system_ai_credential_missing, and only CONFIG_ABSENT can fall through',
+    /\[SYSTEM_AI_CATEGORY\.CREDENTIAL_ABSENT\]: "system_ai_credential_missing"/.test(bridgeSrc)
+    && /resolved\.category === SYSTEM_AI_CATEGORY\.CONFIG_ABSENT && !systemAiRequired\(\)/.test(bridgeSrc)
+    && /code: "system_ai_required_config_missing"/.test(bridgeSrc),
+    'bridge.js: SYSTEM_AI_HTTP + resolveSystemAiAuthority');
+
+  // The blind-window save hazard, executed: a save while the configuration is hidden CREATES a row.
+  const saved = await svc.save({ usage: 'gameplay', provider: 'alibaba', model: 'qwen3-max', endpoint: ALIBABA, encryptedApiKey: C_ROTATED });
+  const createdConfigs = store.state.configs.filter((r) => r.usage_scope === 'gameplay');
+  const restored = makeSystemStore({
+    policy: 'shared_readwrite',
+    configs: store.state.configs.map((r) => ({ ...r })),
+    creds: store.state.creds.map((r) => ({ ...r }))
+  });
+  const afterRestore = await svcFor(restored).resolve('gameplay');
+  check('BLIND-4 [EXEC] a save inside a blind window CREATES a second configuration row, and visibility returning makes the scope ambiguous',
+    saved.ok === true && createdConfigs.length === 2 && createdConfigs.some((r) => r.user_id === SVC)
+    && afterRestore.ok === false && afterRestore.category === CATEGORY.DUPLICATE_ROWS,
+    `gameplay rows after save=${createdConfigs.length} then resolve=${afterRestore.category}`);
+
+  // A credential the account cannot see is not "unwritable" — it is ABSENT, because the only presence
+  // oracle is the primary-key route and that answers 404. So `save()` never issues a write against a
+  // hidden row at all: it reads the reference as dangling and repairs it by creating a new one. The
+  // vendor's answer to a hidden write therefore cannot be observed from this path, and the hazard is
+  // a silent re-creation rather than a refusal. Modelled under all three candidate answers to show the
+  // outcome does not depend on which one the vendor gives.
+  const partial = [];
+  for (const hiddenWrite of ['forbidden', 'notfound', 'noop']) {
+    const s = makeSystemStore({ ...liveSeed(ORIGINAL, 'private'), hiddenWrite });
+    s.transfer(['1', '2']); // configurations moved, credentials deliberately left behind
+    const svc = svcFor(s);
+    const r = await svc.save({ usage: 'gameplay', provider: 'alibaba', model: 'qwen3-max', endpoint: ALIBABA, encryptedApiKey: C_ROTATED });
+    const abandoned = s.state.creds.find((c) => c.id === '19');
+    const fresh = s.state.creds.find((c) => String(c.id) === String(r.credentialId));
+    const writesToHidden = s.state.calls.filter((c) => c.table === CRED && c.method === 'PUT' && String(c.id) === '19');
+    partial.push({
+      hiddenWrite, ok: r.ok === true, newId: r.credentialId, repointed: r.ok && r.credentialId !== '19',
+      orphanUntouched: abandoned?.encrypted_api_key === C_GAMEPLAY && abandoned?.user_id === ORIGINAL,
+      newOwnedBySvc: fresh?.user_id === SVC,
+      dangling: svc.events.some((e) => e.name === 'system_ai_credential_reference_dangling'),
+      writesToHidden: writesToHidden.length
+    });
+  }
+  check('BLIND-5 [EXEC] a save with the configurations transferred but the CREDENTIAL left behind silently ABANDONS that row and creates a new one — identical under all three candidate vendor answers',
+    partial.length === 3 && partial.every((p) => p.ok && p.repointed && p.orphanUntouched && p.newOwnedBySvc && p.dangling && p.writesToHidden === 0),
+    partial.map((p) => `${p.hiddenWrite}:new=${p.newId},abandoned=${p.orphanUntouched}`).join(' '));
+  gap('BLIND-5-GAP', 'no write is ever attempted against a row hidden by private RLS on this path, so the vendor\'s exact answer to one is unobservable here and moot for save(); the real consequence is that a half-transferred state is "repaired" by orphaning the old credential');
+
+  // The other half: a save with NO key cannot create anything, so the dangling reference survives and
+  // USE stays loud instead of silently re-billing.
+  const noKey = makeSystemStore(liveSeed(ORIGINAL, 'private'));
+  noKey.transfer(['1', '2']);
+  const noKeySvc = svcFor(noKey);
+  const noKeySave = await noKeySvc.save({ usage: 'gameplay', model: 'qwen3-max' });
+  const noKeyUse = await noKeySvc.resolve('gameplay');
+  check('BLIND-6 [EXEC] a key-less save in the same half-transferred state preserves the reference and leaves USE loud (credential_absent), never a fallback',
+    noKeySave.ok === true && noKeySave.credentialPreserved === true && noKeySave.credentialId === '19'
+    && noKeyUse.ok === false && noKeyUse.category === CATEGORY.CREDENTIAL_ABSENT
+    && noKey.state.creds.length === 14,
+    `save preserved=${noKeySave.credentialPreserved} then resolve=${noKeyUse.category}`);
+}
+
+console.log('\n── XFER: after the transfer, with private RLS on ─────────────────────────────');
+{
+  const store = makeSystemStore(liveSeed(ORIGINAL, 'private'));
+  store.transfer(['1', '2', '19', '20']); // configurations first-or-together with their credentials
+  const svc = svcFor(store);
+
+  const gameplay = await svc.resolve('gameplay');
+  const tutor = await svc.resolve('tutor');
+  check('XFER-1 [EXEC] USE resolves both scopes under private RLS once the rows are the service account\'s',
+    gameplay.ok === true && gameplay.apiKey === KEY_GAMEPLAY && gameplay.endpoint === ALIBABA
+    && tutor.ok === true && tutor.apiKey === KEY_TUTOR,
+    `gameplay=${gameplay.ok}/${gameplay.category ?? ''} tutor=${tutor.ok}/${tutor.category ?? ''}`);
+
+  const described = await svc.describe('gameplay');
+  const serialized = JSON.stringify(described);
+  check('XFER-2 [EXEC] the admin READ works under private RLS and still carries no key material in either direction',
+    described.ok === true && described.configured === true && described.credential?.state === CATEGORY.OK
+    && described.credential?.id === '19' && !serialized.includes(KEY_GAMEPLAY) && !serialized.includes(C_GAMEPLAY),
+    `state=${described.credential?.state} bytes=${described.credential?.keyBytes} plaintext absent=${!serialized.includes(KEY_GAMEPLAY)}`);
+
+  const status = await svc.publicStatus('gameplay');
+  const statusJson = JSON.stringify(status);
+  check('XFER-3 [EXEC] the player-facing status route works under private RLS and names no credential',
+    status.ok === true && status.available === true && status.configured === true
+    && !statusJson.includes('19') && !statusJson.includes('credential'),
+    `available=${status.available} decisionEngine=${status.decisionEngine}`);
+
+  // TEST is resolve() plus the endpoint decision — the same resolve() USE calls.
+  const testPath = await svc.resolve('gameplay');
+  check('XFER-4 [EXEC] TEST resolves through the identical call USE makes, so a passing test cannot prove a route USE would not take',
+    testPath.ok === true && testPath.provider === gameplay.provider && testPath.model === gameplay.model
+    && testPath.endpoint === gameplay.endpoint && testPath.apiKey === gameplay.apiKey,
+    `provider=${testPath.provider} model=${testPath.model} endpoint=${testPath.endpoint.slice(0, 34)}`);
+  check('XFER-5 [SRC] TEST and USE share one endpoint decision, and a blank Alibaba endpoint is refused before any provider call',
+    /const endpointDecision = systemAiEndpointDecision\(resolved\.provider, resolved\.endpoint\)/.test(fs.readFileSync(path.join(ROOT, 'bridge.js'), 'utf8'))
+    && /const endpoint = systemAiEndpointDecision\(resolved\.provider, resolved\.endpoint\)/.test(fs.readFileSync(path.join(ROOT, 'bridge.js'), 'utf8')),
+    'systemAiEndpointDecision called on both paths');
+
+  // In-place rotation under private RLS: same row id, no new credential row, ownership unchanged.
+  const credsBefore = store.state.creds.length;
+  const rotated = await svc.save({ usage: 'gameplay', model: 'qwen3-max', encryptedApiKey: C_ROTATED });
+  const row19 = store.state.creds.find((r) => r.id === '19');
+  check('XFER-6 [EXEC] SAVE rotates in place under private RLS: same credential id, no new row, config id unchanged',
+    rotated.ok === true && rotated.credentialRotated === true && rotated.credentialId === '19'
+    && store.state.creds.length === credsBefore && row19.encrypted_api_key === C_ROTATED
+    && store.state.configs.filter((r) => r.usage_scope === 'gameplay').length === 1,
+    `credentialId=${rotated.credentialId} rows=${credsBefore}->${store.state.creds.length}`);
+
+  const putBodies = store.state.calls.filter((c) => c.method === 'PUT' && c.body).map((c) => c.body);
+  const postBodies = store.state.calls.filter((c) => c.method === 'POST' && c.body).map((c) => c.body);
+  check('XFER-7 [EXEC] no write this module makes carries user_id, so a save can neither claim nor lose ownership',
+    [...putBodies, ...postBodies].length > 0 && [...putBodies, ...postBodies].every((b) => !('user_id' in b)),
+    `${putBodies.length} PUT + ${postBodies.length} POST bodies, none naming user_id`);
+
+  // A dangling reference is repaired by ONE create, which the vendor stamps to the writer.
+  const dangling = makeSystemStore({
+    policy: 'private',
+    configs: [{ id: '1', usage_scope: 'gameplay', enabled: 1, provider: 'alibaba', model: 'qwen3-max', endpoint: ALIBABA, credential_id: '999', parameter_overrides: null, user_id: SVC }],
+    creds: [],
+    nextId: 300
+  });
+  const repaired = await svcFor(dangling).save({ usage: 'gameplay', encryptedApiKey: C_ROTATED });
+  const created = dangling.state.creds.find((r) => String(r.id) === String(repaired.credentialId));
+  check('XFER-8 [EXEC] a repaired reference is created already owned by the service account, so ownership does not drift back after the migration',
+    repaired.ok === true && created?.user_id === SVC && dangling.state.configs[0].credential_id === String(repaired.credentialId),
+    `new credential ${repaired.credentialId} owner=${created?.user_id === SVC ? 'service account' : created?.user_id}`);
+}
+
+console.log('\n── ORPHAN: are the other twelve credential rows required? ────────────────────');
+{
+  const store = makeSystemStore(liveSeed(ORIGINAL, 'private'));
+  store.transfer(['1', '2', '19', '20']);
+  const svc = svcFor(store);
+  await svc.resolve('gameplay'); await svc.resolve('tutor');
+  await svc.describe('gameplay'); await svc.describe('tutor');
+  await svc.publicStatus('gameplay'); await svc.publicStatus('tutor');
+  await svc.save({ usage: 'tutor', model: 'qwen3-flash', encryptedApiKey: C_ROTATED });
+  const touched = credentialIdsTouched(store);
+  const listReads = store.state.calls.filter((c) => c.table === CRED && c.id === null);
+  check('ORPHAN-1 [EXEC] across resolve/describe/publicStatus/save for BOTH scopes the only credential ids ever addressed are the two referenced ones',
+    touched.join(',') === '19,20', `ids touched=[${touched.join(',')}]`);
+  check('ORPHAN-2 [EXEC] the credential table is never LISTED — every read is by primary key, so an unreferenced row is not even observable to this code',
+    listReads.length === 0, `${store.state.calls.filter((c) => c.table === CRED).length} credential calls, ${listReads.length} of them list reads`);
+
+  // Every source file this repo ships, scanned for the table name.
+  const skip = new Set(['node_modules', '.git', '.qwen']);
+  const files = [];
+  (function walk(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) { if (!skip.has(entry.name)) walk(path.join(dir, entry.name)); continue; }
+      if (/\.(js|mjs|cjs|json|md|example)$/.test(entry.name) || entry.name === 'Dockerfile') files.push(path.join(dir, entry.name));
+    }
+  })(ROOT);
+  const readers = files.filter((f) => {
+    const text = fs.readFileSync(f, 'utf8');
+    // CORRECTION (agent F, preserving this arm's intent, not its accidental behaviour): the arm's own
+    // words are "the only SHIPPED files with a CODE reference". Markdown documentation is not shipped
+    // code, and a security review that names the table in prose was being counted as a reader — which
+    // made ORPHAN-3 fail in any tree carrying docs, for a reason that has nothing to do with the
+    // product. Only the file KIND filter changed below; every code-line assertion inside the arm is
+    // untouched, so a real second code path to the table would still redden it.
+    if (/\.md$/i.test(path.basename(f))) return false;
+    return text.includes('system_ai_credentials') && !/verify-|\.env\.example|REPORT/.test(path.basename(f));
+  }).map((f) => path.relative(ROOT, f).replace(/\\/g, '/'));
+  // bridge.js names the table in prose only. A reference on a CODE line would be a path to the table,
+  // and that is the distinction this arm exists to make: prose about a table cannot read a row of it.
+  // Decided per line, because a backtick inside a comment is prose and a quoted regex would call it code.
+  const codeLinesNaming = (file) => fs.readFileSync(file, 'utf8').split(/\r?\n/)
+    .map((line, i) => ({ line, n: i + 1 }))
+    .filter(({ line }) => line.includes('system_ai_credentials'))
+    .filter(({ line }) => !/^\s*(\/\/|\*|\/\*)/.test(line));
+  const bridgeProse = codeLinesNaming(path.join(ROOT, 'bridge.js'));
+  const resolverCode = codeLinesNaming(path.join(ROOT, 'ncb', 'systemAiCredentials.js')).length;
+  const gatewayCode = codeLinesNaming(path.join(ROOT, 'ncb', 'gateway.js')).length;
+  check('ORPHAN-3 [SRC] the only shipped files with a CODE reference to the credential table are the resolver and the gateway prohibition; every bridge.js mention is a comment line',
+    readers.length === 3 && readers.includes('ncb/systemAiCredentials.js') && readers.includes('ncb/gateway.js')
+    && readers.includes('bridge.js') && bridgeProse.length === 0 && resolverCode > 0 && gatewayCode > 0,
+    `bridge.js code lines=${bridgeProse.length} (lines ${bridgeProse.map((b) => b.n).join(',') || 'none'}) resolver=${resolverCode} gateway=${gatewayCode}`);
+  const gw = fs.readFileSync(path.join(ROOT, 'ncb', 'gateway.js'), 'utf8');
+  check('ORPHAN-4 [SRC] the browser gateway refuses that table on EVERY verb, so no client path can reach an unreferenced row',
+    /const CREDENTIAL_TABLES = \['system_ai_credentials'\]/.test(gw)
+    && /NEVER_THROUGH_THE_GATEWAY = \[\.\.\.AUTHORITY_TABLES, \.\.\.TOURNAMENT_TABLES, \.\.\.SERVER_ONLY_TABLES, \.\.\.CREDENTIAL_TABLES\]/.test(gw),
+    'CREDENTIAL_TABLES ⊂ NEVER_THROUGH_THE_GATEWAY');
+  gap('ORPHAN-GAP', 'nothing in THIS repo requires the other 12 rows; whether a consumer outside it (an n8n flow, a report, a direct vendor session) reads them is not provable locally — verify by live query before any DELETE, and note that private RLS does not require deleting them');
+}
+
+console.log('\n── ADMIN: does anything depend on the original owner\'s session? ──────────────');
+{
+  const bridgeSrc = fs.readFileSync(path.join(ROOT, 'bridge.js'), 'utf8');
+  const routes = [
+    ['app.get("/ai/system-status", requireBridgeSession,', false],
+    ['app.get("/ai/system-config", requireBridgeSession, requireBridgeAdmin,', true],
+    ['app.put("/ai/system-config", requireBridgeSession, requireBridgeAdmin,', true],
+    ['app.post("/ai/system-credentials/test", requireBridgeSession, requireBridgeAdmin,', true]
+  ];
+  check('ADMIN-1 [SRC] all four System AI routes are session-guarded, and the three administrative ones are role-guarded as well',
+    routes.every(([needle]) => bridgeSrc.includes(needle)),
+    routes.map(([n]) => n.split('"')[1]).join(', '));
+  check('ADMIN-2 [SRC] the admin test is the SESSION ROLE, not ownership of any row — isBridgeAdminRole(req.bridgeUser?.role)',
+    /function requireBridgeAdmin\(req, res, next\) \{[\s\S]{0,120}isBridgeAdminRole\(req\.bridgeUser\?\.role\)/.test(bridgeSrc),
+    'no table read participates in the authorization decision');
+  check('ADMIN-3 [SRC] storage access is the privileged account client only; the caller\'s bearer is never an argument to the resolver',
+    /createSystemAiCredentials\(\{\s*account: clubMount\.account,\s*decrypt: decryptProviderApiKey,\s*event: safeEvent\s*\}\)/.test(bridgeSrc)
+    && !/createSystemAiCredentials\(\{[^}]*req/.test(bridgeSrc),
+    'createSystemAiCredentials({ account, decrypt, event })');
+
+  // Executed: the fake account records every call it is handed. None carries an authorization value,
+  // because the module's call spec has no header field at all.
+  const store = makeSystemStore(liveSeed(SVC, 'private'));
+  const svc = svcFor(store);
+  await svc.resolve('gameplay'); await svc.describe('tutor'); await svc.publicStatus('gameplay');
+  const withAuth = store.state.calls.filter((c) => 'authorization' in c || 'headers' in c || 'bearer' in c);
+  check('ADMIN-4 [EXEC] the resolver\'s storage calls carry no header and no bearer — there is no channel through which a caller identity could reach these tables',
+    store.state.calls.length > 0 && withAuth.length === 0,
+    `${store.state.calls.length} calls, ${withAuth.length} carrying an auth field`);
+  check('ADMIN-5 [SRC] with no privileged channel the routes answer a named 503 rather than falling back to any other identity',
+    /if \(!clubMount\.account \|\| clubMount\.account\.configured !== true\) return null;/.test(bridgeSrc)
+    && /error: "system_ai_channel_unavailable"/.test(bridgeSrc),
+    'getSystemAi() → null → systemAiUnavailable()');
+  check('ADMIN-6 [SRC] the privileged account proves its own identity from the SESSION, and drops the token on a mismatch',
+    (() => { const s = fs.readFileSync(path.join(ROOT, 'clubs', 'ncbAccountClient.js'), 'utf8');
+      return /reason: 'club_account_identity_mismatch'/.test(s) && /token = '';/.test(s) && /CLUB_NCB_EXPECTED_USER_ID|expectedUserId/.test(s); })(),
+    'verifySessionIdentity() compares get-session user.id to the configured expected id');
+}
+
+console.log('\n── CACHE: what has to be invalidated or refreshed ────────────────────────────');
+{
+  const store = makeSystemStore(liveSeed(SVC, 'private'));
+  const svc = svcFor(store);
+  await svc.resolve('gameplay');
+  const readsAfterOne = store.state.calls.filter((c) => c.table === CFG && c.method === 'GET').length;
+  await svc.resolve('gameplay');
+  const readsAfterTwo = store.state.calls.filter((c) => c.table === CFG && c.method === 'GET').length;
+  check('CACHE-1 [EXEC] there is NO row cache: two resolutions issue two configuration reads, so a transfer is visible on the next request without a restart',
+    readsAfterOne === 1 && readsAfterTwo === 2, `config reads: ${readsAfterOne} then ${readsAfterTwo}`);
+
+  const bridgeSrc = fs.readFileSync(path.join(ROOT, 'bridge.js'), 'utf8');
+  check('CACHE-2 [SRC] the only System AI process state is the connection-test ledger, and a SAVE clears it for that scope',
+    /const systemAiTestLedger = new Map\(\);/.test(bridgeSrc)
+    && /systemAiTestLedger\.delete\(usage\);/.test(bridgeSrc)
+    && /if \(systemAiService\) return systemAiService;/.test(bridgeSrc),
+    'systemAiService memoizes the SERVICE object, never a row');
+  check('CACHE-3 [SRC] an ownership change does NOT clear that ledger, so a pre-migration "Connection tested" stamp survives it — one Test click after the transfer re-proves it',
+    !/systemAiTestLedger\.(clear|delete)\([^)]*(owner|user_id|transfer)/.test(bridgeSrc)
+    && /status: "not_tested", detail: "no connection test has run in this process"/.test(bridgeSrc),
+    'the ledger is cleared only by PUT /ai/system-config and by a process restart');
+  check('CACHE-4 [SRC] the 45s ai_source cache is about user_settings, not these two tables, and needs no invalidation for this migration',
+    /const AI_SOURCE_CACHE_TTL_MS = 45000;/.test(bridgeSrc)
+    && /\`\/data\/read\/\$\{USER_SETTINGS_TABLE\}/.test(bridgeSrc)
+    && /function resetAiSourceCache\(userId\)/.test(bridgeSrc),
+    'resolveUserAiSource reads user_settings only');
+  check('CACHE-5 [SRC] the privileged account holds a TOKEN, renewed on 401 with a 15s cooldown — an ownership change does not invalidate it and no re-sign-in is required',
+    (() => { const s = fs.readFileSync(path.join(ROOT, 'clubs', 'ncbAccountClient.js'), 'utf8');
+      return /const RENEWAL_COOLDOWN_MS = 15000;/.test(s) && /if \(token\) return Promise\.resolve\(\{ ok: true \}\);/.test(s); })(),
+    'ensureSession() reuses the live token; only a 401 or an identity mismatch drops it');
+}
+
+console.log('\n── PERSONAL: can player credentials be restricted to owner-only? ─────────────');
+{
+  const ownCipher = encrypt('sk-player-own-should-never-be-logged');
+  const foreignCipher = encrypt('sk-player-foreign-should-never-be-logged');
+  const seedPersonal = () => {
+    personal.rows = [
+      { id: '1', user_id: PLAYER, usage: 'gameplay', provider: 'alibaba', model: 'qwen3-flash', endpoint: ALIBABA, encrypted_api_key: ownCipher, updated_at: null },
+      { id: '2', user_id: FOREIGN_PLAYER, usage: 'gameplay', provider: 'alibaba', model: 'qwen3-flash', endpoint: ALIBABA, encrypted_api_key: foreignCipher, updated_at: null }
+    ];
+    personal.calls = [];
+  };
+  const reqFor = (tok, id) => ({
+    bridgeUser: { id, role: 'user', email: '' },
+    get: (h) => (String(h).toLowerCase() === 'authorization' ? `Bearer ${tok}` : '')
+  });
+  const statusOf = (e) => Number(e?.status ?? 0);
+
+  const outcomes = {};
+  for (const policy of ['shared_readwrite', 'private']) {
+    personal.policy = policy;
+    seedPersonal();
+    const own = await bridge.resolveStoredCredential(reqFor('tok-player', PLAYER), '1').then((r) => ({ ok: true, ...r })).catch((e) => ({ ok: false, status: statusOf(e) }));
+    const foreign = await bridge.resolveStoredCredential(reqFor('tok-player', PLAYER), '2').then((r) => ({ ok: true, ...r })).catch((e) => ({ ok: false, status: statusOf(e) }));
+    const list = await bridge.listOwnCredentialsDecision(reqFor('tok-player', PLAYER));
+    outcomes[policy] = { own, foreign, list };
+  }
+  check('PERSONAL-1 [EXEC] a player resolves their OWN credential identically under shared_readwrite and under private',
+    outcomes.shared_readwrite.own.ok === true && outcomes.private.own.ok === true
+    && outcomes.shared_readwrite.own.apiKey === 'sk-player-own-should-never-be-logged'
+    && outcomes.private.own.apiKey === outcomes.shared_readwrite.own.apiKey,
+    `shared=${outcomes.shared_readwrite.own.ok} private=${outcomes.private.own.ok}`);
+  check('PERSONAL-2 [EXEC] naming somebody else\'s credential id gives the SAME 403 under both policies — private changes the mechanism, not the answer',
+    outcomes.shared_readwrite.foreign.ok === false && outcomes.private.foreign.ok === false
+    && outcomes.shared_readwrite.foreign.status === 403 && outcomes.private.foreign.status === 403,
+    `shared=${outcomes.shared_readwrite.foreign.status} private=${outcomes.private.foreign.status}`);
+  check('PERSONAL-3 [EXEC] the list route returns only the caller\'s rows under both policies, and the wire filter it sends already names user_id',
+    outcomes.shared_readwrite.list.status === 200 && outcomes.private.list.status === 200
+    && outcomes.shared_readwrite.list.body.credentials.length === 1
+    && outcomes.private.list.body.credentials.length === 1
+    && personal.calls.some((c) => c.full.includes(`user_id=${PLAYER}`)),
+    `rows=${outcomes.private.list.body.credentials.length} filter on wire=${personal.calls.some((c) => c.full.includes('user_id='))}`);
+
+  // The write side: does a create still land owned by the caller when the vendor stamps it too?
+  personal.policy = 'private';
+  seedPersonal();
+  personal.rows = [];
+  personal.calls = [];
+  const saved = await bridge.saveOwnCredentialDecision(reqFor('tok-player', PLAYER), {
+    usage: 'tutor', provider: 'alibaba', model: 'qwen3-flash', endpoint: ALIBABA, encryptedApiKey: encrypt('sk-player-new')
+  });
+  const createCall = personal.calls.find((c) => c.method === 'POST');
+  check('PERSONAL-4 [EXEC] a personal-credential SAVE under private RLS sends user_id explicitly, so the row is owned by the caller by BOTH mechanisms',
+    saved.status === 200 && createCall?.body?.user_id === PLAYER,
+    `status=${saved.status} wire user_id=${createCall?.body?.user_id}`);
+
+  // The legacy plaintext repair writes back to the caller's own row.
+  personal.policy = 'private';
+  personal.rows = [{ id: '7', user_id: PLAYER, usage: 'gameplay', provider: 'alibaba', model: 'm', endpoint: ALIBABA, encrypted_api_key: 'legacy-plaintext-key', updated_at: null }];
+  personal.calls = [];
+  const repaired = await bridge.resolveStoredCredential(reqFor('tok-player', PLAYER), '7').then((r) => r.apiKey).catch((e) => `ERR:${statusOf(e)}`);
+  const stored = personal.rows.find((r) => r.id === '7')?.encrypted_api_key;
+  check('PERSONAL-5 [EXEC] the legacy-plaintext repair still runs under private RLS: the owner rewrites their own row and the call continues on ciphertext',
+    repaired === 'legacy-plaintext-key' && bridge.storedValueIsCiphertext(stored) === true,
+    `resolved=${repaired === 'legacy-plaintext-key'} row now ciphertext=${bridge.storedValueIsCiphertext(stored)}`);
+
+  const gw = fs.readFileSync(path.join(ROOT, 'ncb', 'gateway.js'), 'utf8');
+  check('PERSONAL-6 [SRC] the personal table is already excluded from the browser gateway by name, so owner-only RLS closes a path no client uses',
+    /'ai_provider_credentials_1770000000'/.test(gw) && /const SERVER_ONLY_TABLES = \[/.test(gw),
+    'SERVER_ONLY_TABLES ⊂ NEVER_THROUGH_THE_GATEWAY');
+}
+
+console.log('\n── SYSREQ: the guard that makes the silent fallback impossible ───────────────');
+{
+  const bridgeSrc = fs.readFileSync(path.join(ROOT, 'bridge.js'), 'utf8');
+  check('SYSREQ-1 [SRC] SYSTEM_AI_REQUIRED is read per request, so it can be set as part of the migration without a rebuild',
+    /const systemAiRequired = \(\) => \/\^\(1\|true\|yes\|on\)\$\/i\.test\(String\(process\.env\.SYSTEM_AI_REQUIRED/.test(bridgeSrc)
+    && /systemAi: \{ required: systemAiRequired\(\), channelConfigured: Boolean\(getSystemAi\(\)\) \}/.test(bridgeSrc),
+    'also observable on GET /health.systemAi.required');
+  check('SYSREQ-2 [SRC] with the guard on, an unreadable configuration returns no apiKey by construction — there is nothing for a call site to bill',
+    /No `apiKey` is returned from here by construction/.test(bridgeSrc)
+    && /if \(resolved\.category === SYSTEM_AI_CATEGORY\.CONFIG_ABSENT\) \{/.test(bridgeSrc),
+    '503 system_ai_required_config_missing');
+  check('SYSREQ-3 [SRC] on a resolved System call the caller\'s own key material is not consulted at all',
+    /const keyForThisCall = async \(\) => \(systemOn \? authority\.apiKey : await resolveRequestApiKey\(req, effConfig\)\);/.test(bridgeSrc),
+    'config.encryptedApiKey and config.credentialId are unreachable when systemOn');
+  check('SYSREQ-4 [SRC] the guard is scoped to a RECORDED ai_source of system: an account with no settings row keeps the legacy path even with the flag on',
+    /if \(source\?\.aiSource !== AI_SOURCE_SYSTEM \|\| source\.reason\) return \{ system: false, reason: source\?\.reason \?\? null \};/.test(bridgeSrc),
+    'pinned end-to-end by SR-1..SR-7 in verify-session-quota.mjs');
+  gap('SYSREQ-GAP', 'the flag lives in the deployment environment (Coolify), which this gate must not touch: confirm SYSTEM_AI_REQUIRED=1 is set BEFORE, not after, the policy flip');
+}
+
+// ── verdict ─────────────────────────────────────────────────────────────────────────────────────
+const failed = results.filter((r) => !r.pass);
+console.log(`\n===== ${results.length - failed.length}/${results.length} passed =====`);
+if (gaps.length) {
+  console.log(`\n${gaps.length} item(s) not provable from this repo:`);
+  for (const g of gaps) console.log(`  • ${g.id}: ${g.text}`);
+}
+console.log(`VERDICT: ${failed.length === 0 ? 'PASS' : 'FAIL'}`);
+if (failed.length) {
+  console.log('\nFailed arms:');
+  for (const f of failed) console.log(`  ✗ ${f.id}   ${f.detail}`);
+}
+process.exit(failed.length === 0 ? 0 : 1);
