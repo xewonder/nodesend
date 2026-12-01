@@ -24,6 +24,10 @@ COPY tournaments/ ./tournaments/
 # ./games at boot, so an image missing this directory builds green, answers a health check for the length
 # of a container restart, and then crash-loops on `Cannot find module`.
 COPY games/ ./games/
+# The personal library follows the identical rule this file states three times: bridge.js requires
+# ./personal at boot, so an image missing this directory builds green, passes a restart-length health
+# check, and then crash-loops on `Cannot find module './personal'`. The copy is part of the feature.
+COPY personal/ ./personal/
 
 ENV PORT=3001
 

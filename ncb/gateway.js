@@ -88,6 +88,15 @@ const TOURNAMENT_TABLES = ['tournaments', 'tournament_boards', 'tournament_attem
 const TOURNAMENT_GATEWAY_REFUSAL = 'tournament_via_gateway_only';
 const TOURNAMENT_GATEWAY_DETAIL = 'tournament rows are served only by the /tournaments routes, which authorize owner, club and visibility server-side; the generic table relay refuses them on every verb';
 
+// THE THREE PERSONAL-LIBRARY TABLES ARE BLOCKED THE SAME WAY, for the same measured reason, and the
+// names live in ncb/personalTables.js so the dedicated `personal/` mount and this relay refuse them
+// from ONE list. A private collection reachable through `/ncb/data/*` would not be private: the
+// generic relay forwards whatever the caller's bearer can reach, and vendor row isolation is absent
+// on this deployment (`1b3759b`), so the ONLY authorisation is the dedicated route's — session
+// identity, owner read from storage, positive field lists. `parseTables` filters these names out of
+// `NCB_TABLE_ALLOWLIST` too, so no deployment variable can re-open the door.
+const { PERSONAL_TABLES, PERSONAL_GATEWAY_REFUSAL, PERSONAL_GATEWAY_DETAIL } = require("./personalTables.js");
+
 /*
  * GAME RECORDS — the relay's DELETE verb, narrowed. `DELETE /games/:recordedHandId` (games/) is the only
  * path that removes a game COMPLETELY: a recorded game is referenced by community publications, analysis
@@ -162,7 +171,7 @@ const PLAYER_TABLE_WRITE_POLICY = Object.freeze({
 // AI traffic at a key of their choosing. Both are administrative actions and belong on a route that
 // authorizes them as such, on the same service-account model Clubs uses — not on a player CRUD path.
 const CREDENTIAL_TABLES = ['system_ai_credentials'];
-const NEVER_THROUGH_THE_GATEWAY = [...AUTHORITY_TABLES, ...TOURNAMENT_TABLES, ...SERVER_ONLY_TABLES, ...CREDENTIAL_TABLES];
+const NEVER_THROUGH_THE_GATEWAY = [...AUTHORITY_TABLES, ...TOURNAMENT_TABLES, ...PERSONAL_TABLES, ...SERVER_ONLY_TABLES, ...CREDENTIAL_TABLES];
 const WRITE_VERBS = ['create', 'update', 'delete'];
 function writePermission(verb, table) {
   if (!WRITE_VERBS.includes(verb)) return { allowed: true, policy: PLAYER_TABLE_WRITE_POLICY[table] || 'read' };
@@ -1011,6 +1020,17 @@ function buildNcbGateway({ env = process.env, fetchImpl = null, log = null, gues
           detail: TOURNAMENT_GATEWAY_DETAIL
         });
       }
+      // The personal family, refused at the SAME point in the flow and with the same precedence —
+      // before the credential is parsed, so the answer is a fact about the table, never a session
+      // problem the caller does not have.
+      if (PERSONAL_TABLES.includes(table)) {
+        event('ncb_gateway_personal_table_refused', { table, verb: verbName });
+        return reply(res, 403, {
+          status: 'error', data: null,
+          error: PERSONAL_GATEWAY_REFUSAL,
+          detail: PERSONAL_GATEWAY_DETAIL
+        });
+      }
       // Game-record tables the player app never deletes. Refused on the VERB only — reading and writing
       // these tables is untouched, because tutoring and analysis flows legitimately do that — and refused
       // before the credential is parsed, so the answer describes the table rule rather than a session
@@ -1157,6 +1177,18 @@ function buildNcbGateway({ env = process.env, fetchImpl = null, log = null, gues
         detail: TOURNAMENT_GATEWAY_DETAIL
       });
     }
+    // A private collection read answering WITHOUT a session is the worst outcome this feature can
+    // have, so the anonymous family carries the same named refusal, for the same reason as above:
+    // PUBLIC_TABLES is `user_codes` only today, and this makes "somebody widened the public set"
+    // unable to publish a personal row even accidentally.
+    if (PERSONAL_TABLES.includes(table)) {
+      event('ncb_gateway_public_personal_table_refused', { table });
+      return reply(res, 403, {
+        status: 'error', data: null,
+        error: PERSONAL_GATEWAY_REFUSAL,
+        detail: PERSONAL_GATEWAY_DETAIL
+      });
+    }
     if (!PUBLIC_TABLES.includes(table)) {
       event('ncb_gateway_public_table_refused', { table });
       return reply(res, 403, { status: 'error', data: null, error: 'table_not_allowed' });
@@ -1261,6 +1293,7 @@ module.exports = {
   // The tournament narrowing, as data: a gate asserts the blocked set and the refusal NAME the caller
   // receives, rather than re-typing them and passing while the shipped surface drifts.
   TOURNAMENT_TABLES, TOURNAMENT_GATEWAY_REFUSAL, TOURNAMENT_GATEWAY_DETAIL, AUTHORITY_TABLES, PLAYER_TABLE_WRITE_POLICY,
+  PERSONAL_TABLES, PERSONAL_GATEWAY_REFUSAL, PERSONAL_GATEWAY_DETAIL,
   // The game-record DELETE narrowing, as data — same reason as above: the gate asserts the shipped sets
   // and the refusal names, so a policy edited in one place cannot pass a test written against the other.
   CALLER_DELETE_BLOCKED, CALLER_DELETE_BLOCK_REFUSAL, CALLER_DELETE_OWNER_COLUMN,
