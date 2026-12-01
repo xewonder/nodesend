@@ -66,8 +66,10 @@ either (a) grant the tournament service account a read of `recorded_hands.board_
 `TOURNAMENT_STORE_ERROR_STATUS`) when the stored snapshot names `source:'club'`; or (b) add a
 `source` column to `tournament_attempts` stamped server-side. Until one lands, `unknown` and
 `club` refusal is enforced CLIENT-side by `attemptLibrary` + `verifyClubRecoveryProvenanceE2E`
-arms, and the server's `board_not_found` gate is the partial backstop. This is documented, not
-presented as trustworthy.
+arms, and the server's `board_not_found` gate is the partial backstop. MEASURED, not asserted:
+`verify-club-attempt-provenance.mjs` (5/5 over a real mounted router: refusals H1/H1b/H2, the
+collision ACCEPTED today as H3, and H4 refuses a browser-asserted `source` in the body). This is
+documented, not presented as trustworthy.
 
 ## 5. Legacy / unknown policy and reconciliation
 

@@ -88,3 +88,43 @@ type, §4 what needs no migration, §5 optional `club_board_attempts` for member
 
 Nothing was applied, pushed, deployed or migrated; the protected checkouts are byte-identical to how
 they were found (`NodeSend` 15 dirty entries, `BridgeMind-Greta` on `review/bridgemind-2026-11-09`).
+
+---
+
+## H2 CYCLE (2026-12-02, recovery provenance fix + f162df1 rebase)
+
+**BASES, measured:** `merge-base --is-ancestor f162df1 bd814f7` → **false** (F confirmed; both descend
+from `35ac9b2`, merge-base `35ac9b2`) — so the branch was REBASED, not asserted: `d786eb3/c3ba837/
+a89c556/bd814f7` → `cc3f1da/aeff496/c5f66a0/922d61f` onto `f162df1`; `--is-ancestor f162df1 HEAD`
+true after. Content-clean rebase (no conflicts; `f162df1` touches only `bridge.js`,
+`verify-session-quota.mjs`, `verify-system-ai-ownership.mjs` per F). Then `2c8a5c0`
+(`docs/ATTEMPT-PROVENANCE-CONTRACT.md`) and this evidence + probe commit.
+
+**SUITES post-rebase (fresh clone `h2-c-ns`, `npm install`, logs under
+`C:\Users\denis\Github\reports\agent-c-h2-2026-12-02\`):**
+`verify-clubs-gateway.mjs` **311 passed / 0 failed** (`ns-clubs.log`);
+`verify-tournaments-gateway.mjs` **221 / 0** (`ns-tourn.log`);
+`verify-session-quota.mjs` **432/432** durable variant (`ns-quota.log`);
+`club-mutation-plants.mjs`: all four M-plants reddened their arms, **AFTER RESTORE: 311 passed /
+0 failed (exit 0)** (`ns-plants.log`) — the archive→publish authorization KEEP-ARM set is intact on
+the new base. `bridge.js` line citations from the old baseline are VOID after `f162df1` (+26 shift
+past line 3716); none were re-cited here.
+
+**NEW REAL-HTTP PROBE:** `verify-club-attempt-provenance.mjs` **5/5** (`ns-http-probe.log`) —
+H1/H1b ids with no tournament row refuse before any write; H2 the board gate is the server's own
+table; **H3 MEASURED LIMITATION: on an id+board collision the relay ACCEPTS the attempt** (the
+agreed three-table schema cannot see the hand), so until the contract ask lands the client
+`attemptLibrary` gate is the operative door; H4 a browser-supplied `source` on the attempt body is
+refused `client_identity_refused`, never trusted.
+
+**CONTRACT PUBLISHED FOR AGENT B:** `docs/ATTEMPT-PROVENANCE-CONTRACT.md` — `attemptLibrary()` is
+FOUR-VALUED (`none|club|tournament|unknown`); permitted persisted `tournament.source` values are
+EXACTLY `club` and `tournament`; the canonical definer is the FRONTEND file
+`src/services/tournamentRecording.js`; only a NAMED `'tournament'` may be written; `unknown`
+(legacy rows, incl. those the earlier club bug misfiled) fails closed to
+`reconcileLegacyProvenance` — never defaults to tournament. B's rebase onto `f162df1` MUST preserve
+`attemptLibrary`/`attemptLinkMeta` and the `source` stamping or the club guard disappears wholesale
+(G's B↔C hazard).
+
+Restrictions honored: no push, no live NCB, no migration applied, no RLS/gateway change; protected
+checkouts untouched (fetches FROM them were read-only).
