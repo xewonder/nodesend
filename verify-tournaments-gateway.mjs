@@ -98,7 +98,8 @@ const MAIN_TOURNAMENT_SCHEMA = {
   },
   columns: {
     tournaments: {
-      id: 'id', userId: 'owner_user_id', clubId: 'club_id', name: 'name', visibility: 'visibility',
+      id: 'id', userId: 'owner_user_id', clubId: 'club_id', name: 'name', description: 'description',
+      visibility: 'visibility',
       status: 'status', boardCount: 'board_count', sourceLabel: 'source_label', dedupeKey: 'dedupe_key',
       createdAt: 'created_at', updatedAt: 'updated_at'
     },
@@ -164,7 +165,7 @@ const REGISTRY = {
   club_collection_boards: { columns: ['id', 'collection_id', 'board_number', 'dealer', 'vulnerability', 'hands_json'], rows: [], uniques: [] },
 
   tournaments: {
-    columns: ['id', 'owner_user_id', 'club_id', 'name', 'visibility', 'status', 'board_count', 'source_label', 'dedupe_key', 'created_at', 'updated_at'],
+    columns: ['id', 'owner_user_id', 'club_id', 'name', 'description', 'visibility', 'status', 'board_count', 'source_label', 'dedupe_key', 'created_at', 'updated_at'],
     rows: [
       // A PRIVATE published set owned by a club-10 member. The super admin must not see it (T1).
       { id: 'p3', owner_user_id: '3', club_id: null, name: 'Kitchen Table Sets', visibility: 'private', status: 'published', board_count: 2, source_label: 'hand-pbn', dedupe_key: null },
@@ -520,6 +521,10 @@ async function serveIsolated({ env, limits } = {}) {
     }
   });
   const isolated = express();
+  // Same body-parsing stage the live relay mounts before the routers (bridge.js), so a POST against an
+  // isolated mount carries its JSON exactly as it would in production. Without it every write to an
+  // isolated deployment arrived bodyless and failed on the absent `visibility` — the harness, not the feature.
+  isolated.use(express.json());
   isolated.use(mount.router);
   isolated.use((req, res) => res.status(404).json({ success: false, error: CATCH_ALL }));
   const listener = isolated.listen(0, '127.0.0.1');
@@ -534,8 +539,8 @@ async function serveIsolated({ env, limits } = {}) {
 const baseEnv = () => ({ ...process.env });
 
 // ══ 1. THE MOUNTED SURFACE ══════════════════════════════════════════════════
-// The twelve routes, inlined rather than imported from the other repo, so this gate cannot go green
-// because BridgeMind-Greta happens to be absent. Section 12 separately proves they are THE SAME twelve
+// The thirteen routes, inlined rather than imported from the other repo, so this gate cannot go green
+// because BridgeMind-Greta happens to be absent. Section 12 separately proves they are THE SAME thirteen
 // the frozen contract names.
 const EXPECTED_ROUTES = Object.freeze([
   { op: 'listTournaments', method: 'GET', path: '/tournaments', guard: 'any-session', ownerFromStore: false },
@@ -549,7 +554,8 @@ const EXPECTED_ROUTES = Object.freeze([
   { op: 'deleteTournament', method: 'DELETE', path: '/tournaments/:tournamentId', guard: 'manage', ownerFromStore: true },
   { op: 'startBoard', method: 'POST', path: '/tournaments/:tournamentId/boards/:boardNumber/start', guard: 'play', ownerFromStore: true },
   { op: 'listAttempts', method: 'GET', path: '/tournaments/:tournamentId/attempts', guard: 'self', ownerFromStore: true },
-  { op: 'recordAttempt', method: 'POST', path: '/tournaments/:tournamentId/attempts', guard: 'self', ownerFromStore: true }
+  { op: 'recordAttempt', method: 'POST', path: '/tournaments/:tournamentId/attempts', guard: 'self', ownerFromStore: true },
+  { op: 'listParticipants', method: 'GET', path: '/tournaments/:tournamentId/participants', guard: 'manage', ownerFromStore: true }
 ]);
 const shape = (route) => `${route.method} ${route.path}`;
 
@@ -571,7 +577,7 @@ const tournamentBucket = collectRoutes(tournamentMount.router.stack ?? [], 0, em
 const mounted = tournamentBucket.direct;
 const declared = tournamentRoutes.map(shape);
 const expected = EXPECTED_ROUTES.map(shape);
-check('1a. the surface declares exactly the twelve contract routes',
+check('1a. the surface declares exactly the thirteen contract routes',
   JSON.stringify(declared.slice().sort()) === JSON.stringify(expected.slice().sort()),
   `declared ${declared.length}: ${declared.join(' | ')}`);
 const notMounted = expected.filter((route) => !mounted.includes(route));
@@ -587,8 +593,8 @@ check('1e. the declared guard per route is the contract guard, and every row-sco
   JSON.stringify(tournamentRoutes.map((route) => `${route.op}:${route.guard}:${route.ownerFromStore}`))
     === JSON.stringify(EXPECTED_ROUTES.map((route) => `${route.op}:${route.guard}:${route.ownerFromStore}`)),
   tournamentRoutes.map((route) => `${route.op}:${route.guard}:${route.ownerFromStore}`).join(' | '));
-check('1f. ten of the twelve routes resolve their target from storage, not from the path',
-  tournamentRoutes.filter((route) => route.ownerFromStore).length === 10
+check('1f. eleven of the thirteen routes resolve their target from storage, not from the path',
+  tournamentRoutes.filter((route) => route.ownerFromStore).length === 11
     && tournamentRoutes.every((route) => EXPECTED_ROUTES.find((e) => e.op === route.op).ownerFromStore === route.ownerFromStore),
   tournamentRoutes.filter((route) => route.ownerFromStore).map((route) => route.op).join(','));
 check('1g. tournament routes are unprefixed, so /api/tournaments is NOT served here',
@@ -596,7 +602,7 @@ check('1g. tournament routes are unprefixed, so /api/tournaments is NOT served h
   mounted.filter((route) => route.includes('/api/')).join(' | '));
 check('1h. the mount is always registered, even when the store cannot be built',
   tournamentMount.router !== undefined && typeof tournamentMount.router.stack === 'object'
-    && mounted.length === 12,
+    && mounted.length === 13,
   `stack ${tournamentMount.router?.stack?.length ?? 'none'} mounted ${mounted.length}`);
 check('1i. no parameter route swallows a literal segment (publish is not read as an id-verb)',
   mounted.includes('POST /tournaments/:tournamentId/publish')
@@ -619,7 +625,8 @@ const surfaceProbes = [
   ['DELETE', '/tournaments/p3', { confirm_name: 'probe' }],
   ['POST', '/tournaments/p3/boards/1/start', { original_seat: 'North' }],
   ['GET', '/tournaments/p3/attempts', undefined],
-  ['POST', '/tournaments/p3/attempts', { board_number: '1', original_seat: 'North', recorded_hand_id: 'rh-1' }]
+  ['POST', '/tournaments/p3/attempts', { board_number: '1', original_seat: 'North', recorded_hand_id: 'rh-1' }],
+  ['GET', '/tournaments/p3/participants', undefined]
 ];
 // A route that was never registered falls through to the relay's catch-all, which answers
 // `{success:false, error:"Endpoint not found"}`. A tournament route answers either a tournament refusal
@@ -635,7 +642,7 @@ for (const [method, route, body] of surfaceProbes) {
     fellThrough.push(`${method} ${route} = ${answer.status} ${text.slice(0, 60)}`);
   }
 }
-check('1j. all twelve routes answer in the tournament envelope and none falls to the relay catch-all',
+check('1j. all thirteen routes answer in the tournament envelope and none falls to the relay catch-all',
   fellThrough.length === 0, fellThrough.join(' | '));
 const stray = await call('GET', '/tournaments/p3/boards/1/nonsense', { token: SUPER_TOKEN });
 check('1k. a path NO tournament route claims is still the relay 404, not a 500',
@@ -862,7 +869,7 @@ check('3a. every identity-bearing or undeclared field is refused 400 client_iden
   refused.length === 0, refused.join(' | '));
 check('3b. `user_id` appears in NO allow-list, for query or body, on ANY operation',
   Object.values(tournamentBodyFields).every((spec) => !spec.body.includes('user_id') && !spec.query.includes('user_id'))
-    && Object.keys(tournamentBodyFields).length === 12,
+    && Object.keys(tournamentBodyFields).length === 13,
   Object.entries(tournamentBodyFields).filter(([, spec]) => spec.body.includes('user_id') || spec.query.includes('user_id')).map(([k]) => k).join(','));
 // The positive control. Without it, 3a would be satisfied by a route that refuses EVERYTHING, and the
 // feature would be broken while the gate looked green.
@@ -1998,15 +2005,15 @@ const routeMismatch = contractEndpoints.filter(([op, endpoint]) => {
   const mine = tournamentRoutes.find((route) => route.op === op);
   return !mine || `${mine.method} ${mine.path}` !== endpointShape(endpoint);
 });
-check('12e. the twelve route paths and verbs are the contract\'s, path grammar included',
-  contract !== null && routeMismatch.length === 0 && contractEndpoints.length === 12
-    && tournamentRoutes.length === 12,
+check('12e. the thirteen route paths and verbs are the contract\'s, path grammar included',
+  contract !== null && routeMismatch.length === 0 && contractEndpoints.length === 13
+    && tournamentRoutes.length === 13,
   contractNote || routeMismatch.map(([op, e]) => `${op} ${endpointShape(e)}`).join(' | '));
 const fieldMismatch = contract
   ? Object.entries(contract.TOURNAMENT_BODY_FIELDS).filter(([op, spec]) => !same(spec, tournamentBodyFields[op]))
   : ['missing'];
 check('12f. the positive field allow-list is the contract\'s, per operation',
-  contract !== null && fieldMismatch.length === 0 && Object.keys(contract.TOURNAMENT_BODY_FIELDS).length === 12,
+  contract !== null && fieldMismatch.length === 0 && Object.keys(contract.TOURNAMENT_BODY_FIELDS).length === 13,
   contractNote || fieldMismatch.map(([op]) => op).join(','));
 // Reason-name drift, in BOTH directions, which is the only form of this check that means anything:
 //  • every name NodeSend can answer must be a name the contract publishes — otherwise the browser has no
@@ -2306,7 +2313,7 @@ check('13h. no service-account credential, caller token or bearer value appeared
 const health = await (await realFetch(`${BASE}/health`)).json().catch(() => ({}));
 check('13i. /health describes tournaments in booleans and counts, with no table, column or credential',
   health?.tournaments && typeof health.tournaments.configured === 'boolean'
-    && health.tournaments.routes === 12 && health.tournaments.membershipBridge === 'club-store'
+    && health.tournaments.routes === 13 && health.tournaments.membershipBridge === 'club-store'
     && !JSON.stringify(health.tournaments).includes(CLUB_ACCOUNT_EMAIL)
     && !JSON.stringify(health.tournaments).includes('hands_json'),
   JSON.stringify(health?.tournaments ?? {}));
@@ -2508,6 +2515,138 @@ const crossScopeCheck = tournamentAuthorize({
 check('15ab. a refused category change carries no scope to apply',
   crossScopeCheck.allow !== true && crossScopeCheck.scope === undefined,
   JSON.stringify(crossScopeCheck).slice(0, 160));
+
+// ══ 16. THE DESCRIPTION AXIS AND THE PARTICIPANT/COMPLETION READ (2026-12-01) ══
+// Both halves of the admin lifecycle that the twelve-route surface could not answer: an admin could
+// set a title and availability but no description, and nobody could see WHO PLAYED and HOW FAR.
+// Every fact below is checked TWICE — once on the wire answer, once on the storage row the mock
+// actually holds — because a 200 over an unconfirmed write is the failure this whole relay refuses.
+resetTournamentTables();
+
+const descBody = { name: 'Blurb Set', visibility: 'private', boards: [legalBoard(1)],
+  description: 'Two  spaces   here\nNew line' };
+const descCreate = await ask('POST', '/tournaments', { token: 'tok-noclub', body: descBody });
+const descId = descCreate.body?.data?.id;
+check('16a. a create carrying a description stores it (collapsed spaces, newlines kept) and answers it',
+  descCreate.status === 200 && descCreate.body?.data?.description === 'Two spaces here\nNew line'
+    && rowOf('tournaments', descId)?.description === 'Two spaces here\nNew line',
+  `${descCreate.status} ${JSON.stringify(descCreate.body?.data?.description ?? descCreate.body?.error)}`);
+const descRead = await ask('GET', `/tournaments/${descId}`, { token: 'tok-noclub' });
+check('16b. the single-row read carries the description back, so the player info screen can render it',
+  descRead.status === 200 && descRead.body?.data?.description === 'Two spaces here\nNew line',
+  `${descRead.status} ${JSON.stringify(descRead.body?.data?.description ?? descRead.body?.error)}`);
+const descPatch = await call('PATCH', `/tournaments/${descId}`, { token: 'tok-noclub', body: { description: 'Edited blurb' } });
+check('16c. PATCH updates the description, reads back, and the stored row says the same',
+  descPatch.status === 200 && descPatch.body?.data?.description === 'Edited blurb'
+    && descPatch.body?.data?.unverified === false && rowOf('tournaments', descId).description === 'Edited blurb',
+  `${descPatch.status} ${JSON.stringify(descPatch.body?.data?.description ?? descPatch.body?.error)}`);
+const descClear = await call('PATCH', `/tournaments/${descId}`, { token: 'tok-noclub', body: { description: '' } });
+check('16d. an empty description clears to null rather than storing an empty-string fact',
+  descClear.status === 200 && descClear.body?.data?.description === null
+    && rowOf('tournaments', descId).description === null,
+  `${descClear.status} ${JSON.stringify(descClear.body?.data?.description ?? descClear.body?.error)}`);
+const descTooLong = await call('POST', '/tournaments', { token: 'tok-noclub',
+  body: { name: 'Too Long', visibility: 'private', boards: [legalBoard(1)], description: 'x'.repeat(2001) } });
+check('16e. 2001 characters is refused invalid_description, and no header row was created',
+  descTooLong.status === 400 && descTooLong.body?.error === 'invalid_description'
+    && !rowsOf('tournaments').some((row) => row.name === 'Too Long'),
+  `${descTooLong.status} ${descTooLong.body?.error}`);
+const descControl = await call('POST', '/tournaments', { token: 'tok-noclub',
+  body: { name: 'Bell Set', visibility: 'private', boards: [legalBoard(1)], description: 'a\u0007b' } });
+check('16f. a control character in the description is refused, never stored scrubbed or raw',
+  descControl.status === 400 && descControl.body?.error === 'invalid_description'
+    && !rowsOf('tournaments').some((row) => row.name === 'Bell Set'),
+  `${descControl.status} ${descControl.body?.error}`);
+const descBodyProbe = await call('POST', '/tournaments', { token: 'tok-noclub',
+  body: { name: 'X', visibility: 'private', boards: [legalBoard(1)], description: 42 } });
+check('16g. a non-string description is a 400, not a coercion to "42"',
+  descBodyProbe.status === 400 && descBodyProbe.body?.error === 'invalid_description',
+  `${descBodyProbe.status} ${descBodyProbe.body?.error}`);
+// The optional-column deployment: a schema that never declared `description` keeps working for every
+// other write, and REFUSES a non-empty description under its own name instead of dropping it silently.
+const noDescSchema = {
+  ...MAIN_TOURNAMENT_SCHEMA,
+  columns: { ...MAIN_TOURNAMENT_SCHEMA.columns, tournaments: { ...MAIN_TOURNAMENT_SCHEMA.columns.tournaments } }
+};
+delete noDescSchema.columns.tournaments.description;
+const noDesc = await serveIsolated({ env: { ...baseEnv(), TOURNAMENT_NCB_SCHEMA_JSON: JSON.stringify(noDescSchema) } });
+const noDescCreate = await call('POST', '/tournaments', { token: 'tok-noclub', base: noDesc.base,
+  body: { name: 'No Column', visibility: 'private', boards: [legalBoard(1)], description: 'typed anyway' } });
+check('16h. a deployment without the column answers 503 description_unsupported for a NON-EMPTY description, and writes nothing',
+  noDescCreate.status === 503 && noDescCreate.body?.error === 'description_unsupported',
+  `${noDescCreate.status} ${JSON.stringify(noDescCreate.body).slice(0, 160)}`);
+const noDescPlain = await call('POST', '/tournaments', { token: 'tok-noclub', base: noDesc.base,
+  body: { name: 'No Column OK', visibility: 'private', boards: [legalBoard(1)] } });
+check('16h2. the same deployment imports normally with NO description (optional means optional, not broken)',
+  noDescPlain.status === 200 && noDescPlain.body?.data?.name === 'No Column OK',
+  `${noDescPlain.status} ${noDescPlain.text.slice(0, 140)}`);
+await noDesc.close();
+
+// ── participants ────────────────────────────────────────────────────────────
+const roster = await ask('GET', '/tournaments/pubp/participants', { token: SUPER_TOKEN });
+const rosterRows = roster.body?.data?.participants ?? [];
+check('16i. the public set\u2019s roster is derived from the seeded attempt rows: two players, one board each of two, ranked deterministically',
+  roster.status === 200 && rosterRows.length === 2
+    && rosterRows[0].user_id === '3' && rosterRows[0].boards_completed === 1 && rosterRows[0].completion_pct === 50 && rosterRows[0].rank === 1
+    && rosterRows[1].user_id === '4' && rosterRows[1].rank === 2
+    && roster.body.data.board_count === 2 && roster.body.data.attempt_rows === 2 && roster.body.data.basis === 'attempt-rows',
+  `${roster.status} ${JSON.stringify(rosterRows).slice(0, 220)}`);
+check('16j. the roster discloses completion facts only — no recorded-hand ids, seats or storage column names',
+  JSON.stringify(roster.body).includes('rh-3-1') === false
+    && JSON.stringify(roster.body).includes('player_user_id') === false
+    && JSON.stringify(roster.body).includes('original_seat') === false,
+  roster.text.slice(0, 200));
+const memberRoster = await ask('GET', '/tournaments/pubp/participants', { token: 'tok-member10' });
+const clubMemberRoster = await ask('GET', '/tournaments/c10p/participants', { token: 'tok-member10' });
+const strangerRoster = await ask('GET', '/tournaments/p3/participants', { token: 'tok-member11' });
+check('16k. `manage` is the guard: a plain member is refused on public (super_admin_required) and club (not_a_club_admin) sets, and a stranger on a private one (owner_only)',
+  memberRoster.status === 403 && memberRoster.body?.error === 'super_admin_required'
+    && clubMemberRoster.status === 403 && clubMemberRoster.body?.error === 'not_a_club_admin'
+    && strangerRoster.status === 403 && strangerRoster.body?.error === 'owner_only',
+  `${memberRoster.status}/${memberRoster.body?.error} ${clubMemberRoster.status}/${clubMemberRoster.body?.error} ${strangerRoster.status}/${strangerRoster.body?.error}`);
+const ownerRoster = await ask('GET', '/tournaments/p3/participants', { token: 'tok-member10' });
+check('16k2. the private set\u2019s OWN owner reads their roster (a3: one player, one board of two)',
+  ownerRoster.status === 200 && ownerRoster.body?.data?.participants?.length === 1
+    && ownerRoster.body.data.participants[0].user_id === '3' && ownerRoster.body.data.participants[0].completion_pct === 50,
+  `${ownerRoster.status} ${JSON.stringify(ownerRoster.body?.data?.participants ?? ownerRoster.body?.error)}`);
+const clubAdminRoster = await ask('GET', '/tournaments/c10p/participants', { token: 'tok-admin10' });
+check('16k3. the owning club\u2019s admin reads the club set\u2019s roster, empty or not, as a real zero not a refusal',
+  clubAdminRoster.status === 200 && Array.isArray(clubAdminRoster.body?.data?.participants)
+    && clubAdminRoster.body.data.participants.length === 0 && clubAdminRoster.body.data.total_players === 0,
+  `${clubAdminRoster.status} ${clubAdminRoster.text.slice(0, 160)}`);
+const secondBoard = await call('POST', '/tournaments/pubp/attempts', { token: 'tok-member10',
+  body: { board_number: '2', original_seat: 'South', recorded_hand_id: 'rh-16j-2' } });
+const rosterAfter = await call('GET', '/tournaments/pubp/participants', { token: SUPER_TOKEN });
+const afterRows = rosterAfter.body?.data?.participants ?? [];
+check('16l. a second distinct board moves that player to 100% and to rank 1 — aggregated, not appended',
+  secondBoard.status === 200 && rosterAfter.status === 200
+    && afterRows.length === 2 && afterRows[0].user_id === '3'
+    && afterRows[0].boards_completed === 2 && afterRows[0].completion_pct === 100
+    && afterRows[1].user_id === '4' && afterRows[1].boards_completed === 1,
+  JSON.stringify(afterRows).slice(0, 240));
+check('16m. replays of ONE board count in `attempts` but not twice in `boards_completed` (completion is distinct boards)',
+  rosterAfter.body.data.attempt_rows === 3, `${rosterAfter.body.data.attempt_rows}`);
+rowsOf('tournament_attempts').push({ id: 'a-orphan', tournament_id: 'pubp', board_number: '2', recorded_hand_id: 'rh-orphan', original_seat: 'North', player_user_id: '' });
+const rosterOrphan = await call('GET', '/tournaments/pubp/participants', { token: SUPER_TOKEN });
+check('16n. a row with an empty player column is counted as UNATTRIBUTED, never as a person and never silently dropped',
+  rosterOrphan.status === 200 && rosterOrphan.body?.data?.unattributed === 1
+    && rosterOrphan.body.data.total_players === 2
+    && rosterOrphan.body.data.participants.every((p) => p.user_id !== ''),
+  JSON.stringify(rosterOrphan.body?.data ?? rosterOrphan.body).slice(0, 200));
+mock.refuseRead = { table: 'tournament_attempts', fragment: 'tournament_id=pubp', status: 500, body: { status: 'error', message: 'read failed' } };
+const rosterRefused = await ask('GET', '/tournaments/pubp/participants', { token: SUPER_TOKEN });
+mock.refuseRead = null;
+check('16o. an unreadable attempt read is a named 503, never a roster of nobody that would read as "nobody played"',
+  rosterRefused.status === 503 && rosterRefused.body?.participants === undefined,
+  `${rosterRefused.status} ${JSON.stringify(rosterRefused.body).slice(0, 140)}`);
+const rosterInjected = await call('GET', '/tournaments/pubp/participants?user_id=4', { token: SUPER_TOKEN });
+check('16p. the roster takes no caller fields: a user_id in the query is refused by name, and no filter can aim it at another player',
+  rosterInjected.status === 400 && rosterInjected.body?.error === 'client_identity_refused'
+    && String(rosterInjected.body?.detail ?? '').includes('user_id'),
+  `${rosterInjected.status} ${JSON.stringify(rosterInjected.body).slice(0, 140)}`);
+const rosterBadId = await call('GET', '/tournaments/..%2f/participants', { token: SUPER_TOKEN });
+check('16q. a malformed tournament id is refused before storage is read',
+  rosterBadId.status === 400, `${rosterBadId.status} ${JSON.stringify(rosterBadId.body).slice(0, 100)}`);
 
 // ══ 14j. THE FIXTURE-TABLE LABELS TOO (evaluated last, once every table exists) ══
 // A loop arm takes its label from a data table, so a duplicate can hide there exactly as it can in a

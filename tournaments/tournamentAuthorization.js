@@ -80,6 +80,9 @@ const TOURNAMENT_VISIBILITIES = Object.freeze(['private', 'club', 'public']);
 const TOURNAMENT_STATUSES = Object.freeze(['draft', 'published']);
 const MAX_TOURNAMENT_NAME_LENGTH = 200;
 const MAX_TOURNAMENT_SOURCE_LABEL_LENGTH = 200;
+// The lifecycle's description axis: long free text, same hygiene rules as the name (no control
+// characters, collapsed runs), and a ceiling that fits the proposed VARCHAR(2000) column.
+const MAX_TOURNAMENT_DESCRIPTION_LENGTH = 2000;
 // The contract's ceiling for ONE import. `MAX_BOARDS_PER_COLLECTION` in the club validator is 200 and is
 // a ceiling it enforces, never raises: a deployment may lower this, never past 200.
 const MAX_TOURNAMENT_BOARDS = 100;
@@ -97,17 +100,21 @@ const isHandId = (value) => HAND_ID.test(String(value ?? '').trim());
  */
 const TOURNAMENT_BODY_FIELDS = Object.freeze({
   listTournaments: { query: ['page', 'limit', 'visibility', 'club_id', 'status'], body: [] },
-  createTournament: { query: [], body: ['name', 'visibility', 'club_id', 'boards', 'source_label', 'dedupe_key'] },
+  createTournament: { query: [], body: ['name', 'description', 'visibility', 'club_id', 'boards', 'source_label', 'dedupe_key'] },
   readTournament: { query: [], body: [] },
   listBoards: { query: [], body: [] },
-  updateTournament: { query: [], body: ['name', 'source_label'] },
+  updateTournament: { query: [], body: ['name', 'description', 'source_label'] },
   setVisibility: { query: [], body: ['visibility', 'club_id'] },
   publish: { query: [], body: [] },
   unpublish: { query: [], body: [] },
   deleteTournament: { query: [], body: ['confirm_name'] },
   startBoard: { query: [], body: ['original_seat'] },
   listAttempts: { query: ['board_number', 'page', 'limit'], body: [] },
-  recordAttempt: { query: [], body: ['board_number', 'original_seat', 'recorded_hand_id'] }
+  recordAttempt: { query: [], body: ['board_number', 'original_seat', 'recorded_hand_id'] },
+  // Participant COMPLETION facts, for the management screen. Query- and body-free by construction:
+  // the tournament is the path target, the attempts are read from storage, and nothing a caller
+  // sends can name a player — the same rule every other route enforces.
+  listParticipants: { query: [], body: [] }
 });
 
 /**
@@ -128,7 +135,12 @@ const TOURNAMENT_ROUTES = Object.freeze([
   { op: 'deleteTournament', method: 'DELETE', path: '/tournaments/:tournamentId', guard: 'manage', ownerFromStore: true },
   { op: 'startBoard', method: 'POST', path: '/tournaments/:tournamentId/boards/:boardNumber/start', guard: 'play', ownerFromStore: true },
   { op: 'listAttempts', method: 'GET', path: '/tournaments/:tournamentId/attempts', guard: 'self', ownerFromStore: true },
-  { op: 'recordAttempt', method: 'POST', path: '/tournaments/:tournamentId/attempts', guard: 'self', ownerFromStore: true }
+  { op: 'recordAttempt', method: 'POST', path: '/tournaments/:tournamentId/attempts', guard: 'self', ownerFromStore: true },
+  // Thirteenth route (2026-12-01): the participant-and-completion read the admin lifecycle asks
+  // for. `manage`, because a completion roster is management information — a club MEMBER may read
+  // the published deals but does not get a list of who else played them; the owner/admin who
+  // imported the set is the audience this screen serves.
+  { op: 'listParticipants', method: 'GET', path: '/tournaments/:tournamentId/participants', guard: 'manage', ownerFromStore: true }
 ]);
 
 /** Which store method each operation needs, so an incomplete adapter fails closed with 503 on the
@@ -145,7 +157,8 @@ const TOURNAMENT_STORE_METHOD_FOR = Object.freeze({
   deleteTournament: 'deleteTournament',
   startBoard: 'getBoard',
   listAttempts: 'listAttempts',
-  recordAttempt: 'recordAttempt'
+  recordAttempt: 'recordAttempt',
+  listParticipants: 'listParticipants'
 });
 
 function refuseIdentityFieldsIn(path) {
@@ -458,7 +471,8 @@ function authorizeTournamentOperation({
     case 'updateTournament':
     case 'publish':
     case 'unpublish':
-    case 'deleteTournament': {
+    case 'deleteTournament':
+    case 'listParticipants': {
       const access = resolveTournamentAccess({ row, session: identity, membership });
       return access.manage
         ? { allow: true, scope: access }
@@ -559,6 +573,25 @@ function validateTournamentSourceLabel(raw) {
     return { valid: false, error: 'invalid_name' };
   }
   return { valid: true, label: label || null };
+}
+
+/* The description axis of the admin lifecycle (title, description, availability). Unlike the name
+   it may be blank — a tournament without a blurb is normal — and unlike the source label it is
+   DISPLAY prose meant to span lines, so tabs and newlines are legal and every other control
+   character is refused. Consecutive spaces collapse; leading/trailing whitespace goes. The ceiling
+   is the proposed column's width; over it is a refusal, never a truncation, because silently
+   cutting a description in half at the boundary is exactly the invented fact this feature refuses
+   to hold anywhere else. */
+const DESCRIPTION_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+function validateTournamentDescription(raw) {
+  if (raw === null || raw === undefined || raw === '') return { valid: true, description: null };
+  if (typeof raw !== 'string') return { valid: false, error: 'invalid_description' };
+  // eslint-disable-next-line no-control-regex
+  if (DESCRIPTION_CONTROL_CHARS.test(raw)) return { valid: false, error: 'invalid_description' };
+  const description = raw.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  if (description === '') return { valid: true, description: null };
+  if (description.length > MAX_TOURNAMENT_DESCRIPTION_LENGTH) return { valid: false, error: 'invalid_description' };
+  return { valid: true, description };
 }
 
 /**
@@ -662,6 +695,12 @@ function validateTournamentInput(op, body = {}, { query = {}, maxBoards = MAX_TO
         if (!label.valid) return badRequest('source_label must be 200 characters or fewer, without control characters.', label.error);
         sourceLabel = label.label;
       }
+      let description = null;
+      if (body.description !== undefined) {
+        const checked = validateTournamentDescription(body.description);
+        if (!checked.valid) return badRequest(`description must be ${MAX_TOURNAMENT_DESCRIPTION_LENGTH} characters or fewer, without control characters.`, checked.error);
+        description = checked.description;
+      }
       let dedupeKey = null;
       if (body.dedupe_key !== undefined && body.dedupe_key !== null && body.dedupe_key !== '') {
         if (typeof body.dedupe_key !== 'string' || !isId(body.dedupe_key)) {
@@ -671,7 +710,7 @@ function validateTournamentInput(op, body = {}, { query = {}, maxBoards = MAX_TO
       }
       const boards = normalizeBoardInput(body.boards);
       if (boards.ok === false) return boards;
-      return { ok: true, value: { name: name.name, visibility: visibility.visibility, clubId, sourceLabel, dedupeKey, boards: boards.value.boards, maxBoards } };
+      return { ok: true, value: { name: name.name, description, visibility: visibility.visibility, clubId, sourceLabel, dedupeKey, boards: boards.value.boards, maxBoards } };
     }
     case 'updateTournament': {
       const changes = {};
@@ -684,6 +723,11 @@ function validateTournamentInput(op, body = {}, { query = {}, maxBoards = MAX_TO
         const label = validateTournamentSourceLabel(body.source_label);
         if (!label.valid) return badRequest('source_label must be 200 characters or fewer, without control characters.', label.error);
         changes.sourceLabel = label.label;
+      }
+      if (body.description !== undefined) {
+        const checked = validateTournamentDescription(body.description);
+        if (!checked.valid) return badRequest(`description must be ${MAX_TOURNAMENT_DESCRIPTION_LENGTH} characters or fewer, without control characters.`, checked.error);
+        changes.description = checked.description;
       }
       if (!Object.keys(changes).length) return badRequest('Nothing to change was named.');
       return { ok: true, value: changes };
@@ -747,6 +791,7 @@ function validateTournamentInput(op, body = {}, { query = {}, maxBoards = MAX_TO
     case 'listBoards':
     case 'publish':
     case 'unpublish':
+    case 'listParticipants':
       return { ok: true, value: {} };
     default:
       return { ok: true, value: {} };
@@ -785,6 +830,9 @@ const TOURNAMENT_STORE_ERROR_STATUS = Object.freeze({
   tournament_not_found: 404, board_not_found: 404, not_found: 404,
   bad_request: 400, invalid_visibility: 400, invalid_status: 400, invalid_club_id: 400,
   invalid_name: 400, invalid_board_number: 400, invalid_original_seat: 400,
+  // The description axis (section 16): a caller-authored value problem, so 400 like the name's,
+  // and the vocabulary publishes it in both directions (gate arm 12g).
+  invalid_description: 400,
   invalid_recorded_hand_id: 400, invalid_dealer: 400, invalid_vulnerability: 400,
   no_boards: 400, too_many_boards: 400, delete_requires_confirmation: 400,
   write_unverified: 502,
@@ -792,6 +840,10 @@ const TOURNAMENT_STORE_ERROR_STATUS = Object.freeze({
   // something other than a row set. As a 200 with `data: []` it is indistinguishable from an empty
   // table, which is how a successfully imported tournament would appear to have vanished.
   tournament_read_unreadable: 503, tournament_store_unavailable: 503,
+  // The caller named a description but the deployment never declared a column for it. An empty
+  // success would be a lie about a stored fact, and a silent drop would be worse; the named 503
+  // says "this deployment cannot hold that field" — the owner's migration decision, not the caller's error.
+  description_unsupported: 503,
   // Not a fact about a player's tournaments: the deployment never named the column that holds the
   // application owner, so no honest scope could be built. 503 and never an empty list.
   tournament_identity_column_unconfigured: 503,
@@ -1062,6 +1114,7 @@ function createTournamentRouter({ store = null, authenticate, limits = {}, colum
       clubId: context.decision.scope.clubId,
       visibility: context.decision.scope.visibility,
       name: value.name,
+      description: value.description,
       sourceLabel: value.sourceLabel,
       dedupeKey: value.dedupeKey,
       boards: value.boards
@@ -1100,6 +1153,7 @@ function createTournamentRouter({ store = null, authenticate, limits = {}, colum
       (context, value) => store.renameTournament({
         tournamentId: context.tournamentId,
         name: value.name,
+        description: value.description,
         sourceLabel: value.sourceLabel
       }));
   });
@@ -1223,6 +1277,31 @@ function createTournamentRouter({ store = null, authenticate, limits = {}, colum
       });
   });
 
+  /*
+   * THE PARTICIPANT AND COMPLETION READ (management information).
+   *
+   * Everything in the answer is DERIVED BY THE SERVER FROM STORAGE: the set of players is the set of
+   * `player_user_id` values on this tournament's attempt rows, "boards completed" is the count of
+   * DISTINCT board numbers per player, and the percentage is computed against the HEADER's board_count.
+   * No client field participates — the route has no body and no query allow-list entry to abuse — and
+   * a row whose player column is empty is counted as UNATTRIBUTED rather than dropped or guessed:
+   * the admin is told storage holds data this feature cannot attribute, which is a fact, instead of
+   * a roster quietly missing a person, which would be an invented one.
+   *
+   * `manage` is the guard on purpose. A completion roster names WHO played and HOW FAR — management
+   * information about other people's play — and the read axes in this file have never granted that to
+   * a mere member. The player's own progress needs no route here: `GET …/attempts` is self-scoped.
+   */
+  router.get('/tournaments/:tournamentId/participants', (req, res) => {
+    const tournamentId = tournamentIdParam(req, res);
+    if (tournamentId === null) return undefined;
+    return guarded('listParticipants', req, res, { tournamentId },
+      (context) => store.listParticipants({
+        tournamentId: context.tournamentId,
+        boardCount: Number(context.row.boardCount) || 0
+      }));
+  });
+
   return router;
 }
 
@@ -1234,6 +1313,7 @@ function storeShapeForResponse(row) {
     user_id: row.ownerId,
     club_id: row.clubId === '' ? null : row.clubId,
     name: row.name,
+    description: row.description ?? null,
     visibility: row.visibility,
     status: row.status,
     board_count: Number(row.boardCount) || 0,
@@ -1248,6 +1328,8 @@ module.exports = {
   TOURNAMENT_VISIBILITIES,
   TOURNAMENT_STATUSES,
   MAX_TOURNAMENT_NAME_LENGTH,
+  MAX_TOURNAMENT_SOURCE_LABEL_LENGTH,
+  MAX_TOURNAMENT_DESCRIPTION_LENGTH,
   MAX_TOURNAMENT_BOARDS,
   DEFAULT_TOURNAMENT_LIST_LIMIT,
   MAX_TOURNAMENT_LIST_LIMIT,
@@ -1264,6 +1346,7 @@ module.exports = {
   validateTournamentInput,
   validateVisibilityChange,
   validateTournamentName,
+  validateTournamentDescription,
   validateTournamentSourceLabel,
   normalizeBoardInput,
   resolveTournamentAccess,

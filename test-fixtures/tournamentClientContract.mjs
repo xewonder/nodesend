@@ -224,7 +224,7 @@ export function validateTournamentBoards(boards) {
   return { valid: true, reason: null };
 }
 
-/** The twelve endpoints, as the client calls them. */
+/** The thirteen endpoints, as the client calls them. */
 export const TOURNAMENT_ENDPOINTS = Object.freeze({
   listTournaments: { method: 'GET', path: '/tournaments' },
   createTournament: { method: 'POST', path: '/tournaments' },
@@ -237,7 +237,10 @@ export const TOURNAMENT_ENDPOINTS = Object.freeze({
   deleteTournament: { method: 'DELETE', path: '/tournaments/{tournamentId}' },
   startBoard: { method: 'POST', path: '/tournaments/{tournamentId}/boards/{boardNumber}/start' },
   listAttempts: { method: 'GET', path: '/tournaments/{tournamentId}/attempts' },
-  recordAttempt: { method: 'POST', path: '/tournaments/{tournamentId}/attempts' }
+  recordAttempt: { method: 'POST', path: '/tournaments/{tournamentId}/attempts' },
+  // Added 2026-12-01: participant and completion info. `manage` in the client's copy of the guard
+  // table — a roster of who played how far is management information, not a member read.
+  listParticipants: { method: 'GET', path: '/tournaments/{tournamentId}/participants' }
 });
 
 /**
@@ -246,17 +249,18 @@ export const TOURNAMENT_ENDPOINTS = Object.freeze({
  */
 export const TOURNAMENT_BODY_FIELDS = Object.freeze({
   listTournaments: { query: ['page', 'limit', 'visibility', 'club_id', 'status'], body: [] },
-  createTournament: { query: [], body: ['name', 'visibility', 'club_id', 'boards', 'source_label', 'dedupe_key'] },
+  createTournament: { query: [], body: ['name', 'description', 'visibility', 'club_id', 'boards', 'source_label', 'dedupe_key'] },
   readTournament: { query: [], body: [] },
   listBoards: { query: [], body: [] },
-  updateTournament: { query: [], body: ['name', 'source_label'] },
+  updateTournament: { query: [], body: ['name', 'description', 'source_label'] },
   setVisibility: { query: [], body: ['visibility', 'club_id'] },
   publish: { query: [], body: [] },
   unpublish: { query: [], body: [] },
   deleteTournament: { query: [], body: ['confirm_name'] },
   startBoard: { query: [], body: ['original_seat'] },
   listAttempts: { query: ['board_number', 'page', 'limit'], body: [] },
-  recordAttempt: { query: [], body: ['board_number', 'original_seat', 'recorded_hand_id'] }
+  recordAttempt: { query: [], body: ['board_number', 'original_seat', 'recorded_hand_id'] },
+  listParticipants: { query: [], body: [] }
 });
 
 /** Response fields the client reads as an identity, and where each one comes from. */
@@ -273,13 +277,13 @@ export const TOURNAMENT_RESPONSE_IDENTITY_FIELDS = Object.freeze({
  */
 export const TOURNAMENT_GATEWAY_REASONS = Object.freeze([
   'bad_request', 'board_not_found', 'club_inactive', 'club_required', 'club_scope_mismatch',
-  'delete_requires_confirmation', 'duplicate_board_number', 'duplicate_import', 'import_incomplete',
-  'import_unverified', 'incomplete_hands', 'invalid_board_number', 'invalid_board_record',
-  'invalid_club_id', 'invalid_dealer', 'invalid_name', 'invalid_original_seat', 'invalid_recorded_hand_id',
-  'invalid_status', 'invalid_visibility', 'invalid_vulnerability', 'no_boards', 'not_a_club_admin',
-  'not_a_club_member', 'not_found', 'not_tournament_owner', 'owner_only', 'publish_refused_unverified',
-  'super_admin_required', 'too_many_boards', 'tournament_name_mismatch', 'tournament_not_found',
-  'tournament_not_published', 'unauthorized', 'write_unverified'
+  'delete_requires_confirmation', 'description_unsupported', 'duplicate_board_number', 'duplicate_import',
+  'import_incomplete', 'import_unverified', 'incomplete_hands', 'invalid_board_number', 'invalid_board_record',
+  'invalid_club_id', 'invalid_dealer', 'invalid_description', 'invalid_name', 'invalid_original_seat',
+  'invalid_recorded_hand_id', 'invalid_status', 'invalid_visibility', 'invalid_vulnerability', 'no_boards',
+  'not_a_club_admin', 'not_a_club_member', 'not_found', 'not_tournament_owner', 'owner_only',
+  'publish_refused_unverified', 'super_admin_required', 'too_many_boards', 'tournament_name_mismatch',
+  'tournament_not_found', 'tournament_not_published', 'unauthorized', 'write_unverified'
 ]);
 
 /** Names the client handles that are not a store outcome at all. */

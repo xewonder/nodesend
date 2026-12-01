@@ -20,7 +20,8 @@
  *   tournaments        owner_user_id (the application owner) and dedupe_key (nullable), plus
  *                      UNIQUE(dedupe_key). Board count, name, visibility, status, club_id and the
  *                      timestamps are there too, as is `user_id` — which is NCB's row-ownership
- *                      slot, NOT the owner (see THE OWNERSHIP SEPARATION below).
+ *                      slot, NOT the owner (see THE OWNERSHIP SEPARATION below). `description`
+ *                      (VARCHAR(2000) NULL) is the optional blurb axis of the admin contract.
  *   tournament_boards  tournament_id, board_number and the required PBN columns, plus
  *                      UNIQUE(tournament_id, board_number) as ONE COMPOSITE KEY.
  *   tournament_attempts player_user_id (the player who recorded the attempt), recorded_hand_id,
@@ -98,7 +99,13 @@ const REQUIRED_COLUMNS = Object.freeze({
  * required set, so an installation whose table has no timestamps still authorizes identically.
  */
 const OPTIONAL_COLUMNS = Object.freeze({
-  tournaments: ['createdAt', 'updatedAt'],
+  // `description` (added 2026-12-01) is the tournament's free-text blurb — the lifecycle asks an
+  // admin to configure title, description and availability. It is OPTIONAL deliberately: a deployment
+  // whose table has no such column keeps working (create/update then refuse a NON-EMPTY description
+  // with the named 503 `description_unsupported` rather than silently dropping it — see
+  // tournamentNcbStore.importTournament), so the column stays the owner's migration choice, not a
+  // guess this relay hard-codes.
+  tournaments: ['createdAt', 'updatedAt', 'description'],
   boards: ['tagsJson', 'createdAt'],
   attempts: ['createdAt']
 });

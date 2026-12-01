@@ -417,6 +417,11 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
       ownerId: eq(row[C.tournaments.userId]),
       clubId: eq(row[C.tournaments.clubId]),
       name: eq(row[C.tournaments.name]),
+      // The blurb axis. Absent column reads as `null` — an honest "this deployment stores no
+      // description", never an empty-string invention that a screen would render as a blank block.
+      description: C.tournaments.description
+        ? (row[C.tournaments.description] === undefined || row[C.tournaments.description] === null ? null : String(row[C.tournaments.description]))
+        : null,
       visibility: AXIS_V.decode(row[C.tournaments.visibility]),
       status: AXIS_S.decode(row[C.tournaments.status]),
       boardCount: Number(row[C.tournaments.boardCount]) || 0,
@@ -596,9 +601,15 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
    * is the one failure that deletes NOTHING, because the row that collided belongs to an earlier import
    * and removing it would be a write this request has no authority to make.
    */
-  async function importTournament({ ownerId, clubId, visibility, name, sourceLabel, dedupeKey, boards }) {
+  async function importTournament({ ownerId, clubId, visibility, name, description, sourceLabel, dedupeKey, boards }) {
     const author = eq(ownerId);
     if (author === '') return { error: 'bad_request', detail: 'the verified caller identity is required to create a tournament' };
+    // A NON-EMPTY description on a deployment that declared no column cannot be honoured: writing it
+    // anyway would drop it silently and answer 200 with a row whose description is gone. The named
+    // 503 says what is missing (the optional column) instead of pretending the field stored.
+    if (eq(description) !== '' && !C.tournaments.description) {
+      return { error: 'description_unsupported', detail: 'the deployment schema names no tournaments.description column; add it or import without a description' };
+    }
 
     const header = {
       [C.tournaments.userId]: author,
@@ -614,6 +625,11 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
     if (eq(clubId) !== '') header[C.tournaments.clubId] = eq(clubId);
     if (eq(dedupeKey) !== '') header[C.tournaments.dedupeKey] = eq(dedupeKey);
     if (eq(sourceLabel) !== '') header[C.tournaments.sourceLabel] = eq(sourceLabel);
+    // A description is only sent when the column was declared (the 503 above already refused a
+    // non-empty one otherwise). Absent, the row simply has no description, which is a legal set.
+    if (C.tournaments.description && description !== null && description !== undefined) {
+      header[C.tournaments.description] = eq(description);
+    }
 
     const created = await run(CREATE(T.tournaments, header));
     if (!created.ok) {
@@ -697,6 +713,7 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
       user_id: author,
       club_id: eq(clubId) === '' ? null : eq(clubId),
       name: eq(name),
+      description: C.tournaments.description ? (description === null || description === undefined ? null : eq(description)) : null,
       visibility: eq(visibility),
       status: 'draft',
       board_count: stored.length,
@@ -788,6 +805,68 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
     };
   }
 
+  /**
+   * The participant and completion roster, DERIVED ENTIRELY FROM THE ATTEMPT ROWS of this tournament.
+   *
+   * There is deliberately NO new table and NO new column behind this: who played, which boards and how
+   * many times are already facts of `tournament_attempts` (`player_user_id`, `board_number`), and this
+   * method only groups them. The completion percentage is computed against the HEADER's board_count —
+   * the number the admin imported — not against whatever a partial read happened to return, so a
+   * player who finished a 24-board set reads as 100%, not as 100% of an unknown denominator.
+   *
+   * Three honesty rules the answer carries:
+   *   · `truncated` — attempt reads are bounded by the store's row limit, and an attempt set at the
+   *     ceiling MAY have more rows the read did not fetch. Completing on a truncated read would
+   *     understate players, so the flag is reported and the admin is told the roster is a floor.
+   *   · `unattributed` — rows whose player column is empty are counted, never dropped or guessed:
+   *     storage holding data this feature cannot attribute is a fact about the data, not a person.
+   *   · ordering is deterministic (boards desc, attempts desc, then player id) so two admins looking
+   *     at the same storage see the same list, and the completion rank is part of the row.
+   */
+  async function listParticipants({ tournamentId, boardCount = 0 }) {
+    const read = await attemptRows({ tournamentId });
+    if (read.error) return { error: read.error, detail: read.detail };
+    const byPlayer = new Map();
+    let unattributed = 0;
+    for (const row of read.rows) {
+      const player = eq(row[C.attempts.userId]);
+      if (player === '') { unattributed += 1; continue; }
+      const boardNumber = eq(row[C.attempts.boardNumber]);
+      const entry = byPlayer.get(player) || { userId: player, boards: new Set(), attempts: 0 };
+      entry.attempts += 1;
+      if (boardNumber !== '') entry.boards.add(boardNumber);
+      byPlayer.set(player, entry);
+    }
+    const total = read.rows.length;
+    const participants = [...byPlayer.values()]
+      .map((entry) => {
+        const boardsCompleted = entry.boards.size;
+        const count = Number(boardCount);
+        return {
+          user_id: entry.userId,
+          boards_completed: boardsCompleted,
+          attempts: entry.attempts,
+          completion_pct: Number.isFinite(count) && count > 0
+            ? Math.round((Math.min(boardsCompleted, count) / count) * 1000) / 10
+            : null
+        };
+      })
+      .sort((a, b) => b.boards_completed - a.boards_completed || b.attempts - a.attempts || (a.user_id < b.user_id ? -1 : a.user_id > b.user_id ? 1 : 0))
+      .map((entry, index) => ({ rank: index + 1, ...entry }));
+    return {
+      tournament_id: eq(tournamentId),
+      board_count: Number(boardCount) || 0,
+      participants,
+      total_players: participants.length,
+      attempt_rows: total,
+      unattributed,
+      truncated: total >= schema.rowLimit,
+      // The roster answers completion, not outcome: scores live in the gameplay layer's recorded
+      // hands, and this relay does not read them, so no number here is a claim about play quality.
+      basis: 'attempt-rows'
+    };
+  }
+
   // ── HEADER WRITES (each confirmed by a read-back of the same row) ────────
   async function updateHeader({ tournamentId, changes }) {
     const body = {};
@@ -809,13 +888,20 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
     return after;
   }
 
-  async function renameTournament({ tournamentId, name, sourceLabel }) {
+  async function renameTournament({ tournamentId, name, description, sourceLabel }) {
+    // A description on a deployment without the column is refused the same way a create is, so the
+    // field never silently disappears between an admin typing it and the row reading back null.
+    if (description !== undefined && eq(description) !== '' && !C.tournaments.description) {
+      return { error: 'description_unsupported', detail: 'the deployment schema names no tournaments.description column' };
+    }
     const changes = {};
     if (name !== undefined) changes.name = name;
+    if (description !== undefined) changes.description = description;
     if (sourceLabel !== undefined) changes.sourceLabel = sourceLabel;
     const updated = await updateHeader({ tournamentId, changes });
     if (updated.error) return updated;
     const unverified = (name !== undefined && updated.name !== eq(name))
+      || (description !== undefined && (description === null ? updated.description !== null : updated.description !== eq(description)))
       || (sourceLabel !== undefined && (sourceLabel === null ? updated.sourceLabel !== null : updated.sourceLabel !== eq(sourceLabel)));
     return { ...toResponse(updated), unverified };
   }
@@ -881,6 +967,7 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
       user_id: shaped.ownerId,
       club_id: shaped.clubId === '' ? null : shaped.clubId,
       name: shaped.name,
+      description: shaped.description ?? null,
       visibility: shaped.visibility,
       status: shaped.status,
       board_count: shaped.boardCount,
@@ -997,6 +1084,8 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
     // attempts
     listAttempts,
     recordAttempt,
+    // management aggregates derived from the same attempt rows (no new storage)
+    listParticipants,
     // diagnostics: names and counts, never row contents, never a credential
     diagnostics: () => ({ failures: failures.slice(-20), verifiedTournaments: [...verified] }),
     verifiedTournaments: verified
