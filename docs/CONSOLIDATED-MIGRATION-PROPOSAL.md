@@ -5,20 +5,38 @@
 read was performed by this review.
 **Prepared:** 2026-12-01, offline only.
 
-> **BASE-CORRECTION BANNER — read before using any verdict below.**
-> My assigned base was NodeSend `6455607`, described to me as the published baseline. **It is not the
-> published tip.** The real `origin/main` is **`35ac9b2`**, which is **17 commits ahead** of it. The
-> order's own "published NodeSend `f162df1`" is not a valid object in this repository at all.
-> Consequence: every statement below that says "at `main`" and cites `ncb/gateway.js` or `bridge.js`
-> line numbers in the 1,085-line range describes **commit `6455607`**, not production. Production
-> verdicts are re-derived against `35ac9b2` and marked **[tip]**. The one substantive change this forced
-> is **P1, which is withdrawn as a finding and closed** — see that section. This correction was issued
-> after the coordinator challenged P1; the challenge was right and I verified the cause myself rather
-> than accepting it.
+> ## ⚠ BASELINE DISCREPANCY — read before using any claim in this document
 >
-> * Branch `f/security-review` = `514f61f` on base `6455607` (the original review).
-> * Branch `f/security-review-tip` = `35ac9b2` (the true published tip), where the corrected gates were re-run.
-> * Clone `C:\Users\denis\Github\bm-f-sec`. Protected owner checkout untouched (`main` `6455607`, 15 dirty files).
+> **The NodeSend production baseline stated in the assignment is wrong, and this review's first pass
+> inherited that error.**
+>
+> | Claim | Actual state, verified |
+> |---|---|
+> | Order §1: "Published production baselines: NodeSend: `f162df1`" | **`f162df1` is not a valid object in this repository.** `git cat-file -t f162df1` → `fatal: Not a valid object name f162df1`. Production NodeSend, as far as this machine can tell, is **`origin/main` = `35ac9b2`** — or **unknown**, if the deployed host is ahead of the last fetch. No fetch from the hosted remote was performed (network to production is prohibited this cycle), so even `35ac9b2` is "the most recent published commit I can see", not a verified deployment. |
+> | Task brief: "published NodeSend is `6455607`" | **`6455607` is 17 commits BEHIND `origin/main`.** `git log --oneline 6455607..origin/main` lists 17, headed by `1b3759b security(ncb): block tournament tables from generic gateway access`. |
+>
+> **Rule applied from here on: every "current" claim names the artifact it describes.**
+> * **`[6455607]`** or an unqualified line number in the 1,085-line `gateway.js` range → the stale commit
+>   I was assigned. Accurate as history, **not** production truth.
+> * **`[tip]`** / `origin/main:…` / line numbers in the 1,269-line `gateway.js` range → `35ac9b2`, the
+>   current published code.
+>
+> This mattered enough to invert one headline: **P1 is withdrawn as a finding and closed** (see §P1).
+> The root cause was mine — I cloned the local path, so `origin/main` resolved to the owner checkout's
+> *local* `main` (`6455607`) and silently masked the gap; I should have resolved the remote-tracking ref
+> and diffed it before calling anything "production". It was **not** a past-tense comment misread; I had
+> quoted the executable array literal at `6455607`, which genuinely did contain those tables at that
+> commit. Both artifacts were read correctly; only their labels were wrong.
+>
+> **Second-order warning for downstream agents:** because the assigned base is 17 commits stale, any
+> file-level survey taken from `6455607` under-reports. `838c295`/`81d9141` added an authorized
+> game-deletion path with real row-level guards, and `5645afd`/`cf7d45b`/`da49f84` reworked tournament
+> import failure reporting — none of that exists at my assigned base. Re-derive against `origin/main`
+> before reusing any verdict here.
+>
+> * Branch `f/security-review` = `514f61f` (base `6455607`) — the original pass.
+> * Branch `f/security-review-tip` = `35ac9b2` + corrections `a89acea`, `b31910c` — the authoritative pass.
+> * Clone `C:\Users\denis\Github\bm-f-sec`. Protected owner checkout untouched (`HEAD 6455607`, 15 dirty).
 
 **Evidence base:** clone `C:\Users\denis\Github\bm-f-sec` at both `6455607` and `35ac9b2`; plus read-only
 inspection of `greta-conv`, `greta-clubs-prep`, `greta-tourn-release`, `ns-tourn-release`,
@@ -68,8 +86,11 @@ NodeSend states it never re-reads the catalogue and cannot
 > (`gateway.js:87`, `:165`, enforced by the executable branches `:1006-1012` and `:1152-1157`, commit
 > `1b3759b`). Everything else below — the club/credential/server-only bans and the write-policy map —
 > is unchanged in kind at the tip, only shifted in line number (file grows 1,085 → 1,269 lines).
-> **What did NOT change at the tip: `dataGuard` still performs no row-level ownership check.** That is the
-> finding that should have led this document, and it is P6.
+> **What did NOT change at the tip, stated precisely:** `dataGuard` still performs **no row-level check on
+> `read`, `create` or `update`**. It *does* now check the owner on **`delete`**, but only on two table pairs
+> (`:1018` blocks `game_analysis_reports`/`replay_attempts`; `:1061` runs `guardCallerDelete` `:972-996` on
+> `recorded_hands`/`community_games`) — added by `81d9141`. That is the finding that should have led this
+> document, and it is P6.
 
 `bm-f-sec/ncb/gateway.js`
 
@@ -234,13 +255,18 @@ refuses unexpected or identity-bearing fields rather than ignoring them.
 
 **Revised verdict: tournament server-side gateway authorization is PROVEN at the published tip.**
 
-**The narrower statement that survives, and it is the one that matters.** `dataGuard` still performs **no
-row-level ownership check whatsoever** — `:1026` table-name only, `:1032` verb-only, `:1040-1045` id/query
-syntax, `:1048` sealed-handle resolution, then it forwards the caller's own `id`, `query` and cookie
-upstream. The *only* reason that is not a tournament hole today is the name-based ban at `:1006`. For every
-table still granted `full` at the tip (`:98-99`: `user_settings`, `llm_preferences`, `recorded_hands`,
-`community_games`, `replay_attempts`, `game_analysis_reports`) the row boundary is delegated entirely to
-vendor RLS. **That is P6, and it is now the top item in this document.**
+**The narrower statement that survives, and it is the one that matters.** `dataGuard` performs **no
+row-level ownership check on `read`, `create` or `update`** — `:1026` table-name only, `:1032` verb-only,
+`:1040-1045` id/query syntax, `:1048` sealed-handle resolution, then it forwards the caller's own `id`,
+`query` and cookie upstream. The *only* reason that is not a tournament hole today is the name-based ban at
+`:1006`. **One qualification I must state rather than overclaim:** the tip *did* add a real row-level check,
+but for **`delete` only** and on **two table pairs only** — `:1018` blocks `game_analysis_reports` and
+`replay_attempts` outright, and `:1061` runs `guardCallerDelete` (`:972-996`, comparing the row's owner
+column against the sealed-handle caller id, failing closed at `:987-989`) on `recorded_hands` and
+`community_games`. Added by `81d9141`. For the still-`full` tables under **read/create/update**
+(`:148-149`: `user_settings`, `llm_preferences`, `recorded_hands`, `community_games`, `replay_attempts`,
+`game_analysis_reports`) the row boundary remains delegated entirely to vendor RLS, which the gate's own
+control arm X1 says does not protect a row. **That is P6, and it is now the top item in this document.**
 
 *Action for the coordinator:* nothing to implement. The obligation is integration hygiene — confirm
 `1b3759b` is an ancestor of every candidate descending from `main`, and ensure no `6455607`-based branch is
@@ -448,12 +474,51 @@ audit, not an isolation claim). *Rollback:* drop the check. *Reason:* one column
 compatible vocabularies and at least one consumer answers wrongly rather than loudly.
 
 ### P6 — Narrow the `shared_readwrite` tables to per-user row isolation
-**Kind: RLS (owner-side NCB decision). The largest real exposure in this review.**
+**Kind: RLS (owner-side NCB decision). Re-verified against `origin/main` = `35ac9b2` [tip] as requested,
+and NARROWED by the 17 commits my assigned base was missing.**
 
 Tables and their current gateway policy: `user_settings`, `llm_preferences`, `recorded_hands`,
-`community_games`, `replay_attempts`, `game_analysis_reports` (all `full`, `ncb/gateway.js:98-99`),
-plus `ai_provider_credentials_1770000000` and the four `ai_quota_*` tables (banned from the browser
-path but reached with the caller's bearer — `bridge.js:1070, 1081, 1520`, `.env.example:74-78`).
+`community_games`, `replay_attempts`, `game_analysis_reports` (all `full`, `ncb/gateway.js:148-149`
+[tip]), plus `ai_provider_credentials_1770000000` and the four `ai_quota_*` tables (banned from the
+browser path but reached with the caller's bearer — `bridge.js:1070, 1081, 1520`, `.env.example:74-78`).
+
+**What the 17 missing commits changed: the exposure is now DELETE-free, but not READ/UPDATE-free.**
+The game-deletion work (`838c295` authorized deletion on the service account, `81d9141` "close the relay
+DELETE bypass around authorized game deletion") added genuine **row-level** guards inside `dataGuard` —
+the only place in this relay that compares an owner value at all:
+
+* `ncb/gateway.js:116` [tip] — `const CALLER_DELETE_BLOCKED = ['game_analysis_reports','replay_attempts'];`,
+  refused outright at `:1018` with `game_record_via_admin_route_only` (`:117-118`).
+* `:119` [tip] — `CALLER_DELETE_OWNER_COLUMN = { recorded_hands: 'user_id', community_games: 'user_id' }`,
+  enforced at `:1061-1062` via `guardCallerDelete` (`:972-996`): caller id taken from the **sealed handle**
+  only (`:973`, 401 at `:974-976` when unbound); row read at `:978`; matched by id at `:984`; 404
+  `not_found_or_not_yours` at `:985`; **403 `ownership_unverifiable` when the owner column is empty
+  (`:987-989`) — it fails closed instead of guessing**; 403 `not_record_owner` when `owner !== callerId`
+  (`:991-993`).
+* **Both guards are gated on `verbName === 'delete'`.** I searched the whole file: the only two
+  `verbName === '<verb>'` row checks are `:1018` and `:1061`, and both are delete. So **`read`, `create`
+  and `update` on all six `full` tables still have no relay-side row check whatsoever** — for those verbs
+  the row boundary remains delegated entirely to vendor RLS, which the repo documents as
+  `shared_readwrite`.
+* Executed proof, including of the limit: `verify-game-delete-bypass.mjs` **20/20** [tip]. Its arm **X1**
+  is the control that matters — *"the vendor alone does NOT protect a row — B deletes A's game straight
+  through (so the relay guard is the only defense)"*. Arm **1c** shows an `administrator` session is
+  refused too (a session role is not ownership); **1d** that claiming the real owner in the query or body
+  buys nothing; **3b** that the block is on DELETE ONLY and reading/writing still works; **5b** that
+  unpublish does not extend to another player's row.
+
+**Revised P6 claim (narrower than the base-only reading, still real):** the open exposure is
+**cross-account READ and UPDATE** of `user_settings`, `llm_preferences`, `recorded_hands`,
+`community_games` — plus cross-account **READ** of `replay_attempts` and `game_analysis_reports`, whose
+delete is now closed. One player reading another's settings, preferences, hand history or published-game
+rows, or overwriting them, remains possible at the relay. **Nobody should report the delete guards as if
+these tables were now isolated.**
+
+**Consequent recommendation, and it is the stronger half of P6:** `guardCallerDelete` is the template to
+extend. It is a relay-side owner comparison that holds *whether or not* the vendor isolates rows, and arm
+X1 proves the vendor does not. Prefer adding the same owner-column check to the **read** and **update**
+verbs on these tables over relying on the RLS change below; treat RLS as defence in depth, not as the
+control.
 
 The repo's own recommendation is that `ai_provider_credentials_1770000000` is the one table where
 tightening is *safe and real*, because "every row is owned by exactly one account, and the owner is the
@@ -534,15 +599,15 @@ NOT TESTED = no offline method available (all live-NCB-only), stated as such.
 |---|---|---|---|
 | 1 | Authentication | **PROVEN (relay)** | `bm-f-sec/bridge.js:367-382`; executed `verify-ncb-gateway.mjs` 123/0; System AI route registration `verify-system-ai-credentials.mjs` S1 [SRC] |
 | 2 | Identity derivation | **PROVEN (relay)** | `bridge.js:297-299` "a user_id in the request body is never consulted"; `ns-tourn-release/tournamentAuthorization.js:883` `userId = String(session.id)`; body-field allow-lists `:98-111`, refusal `:150-171`; executed `verify-session-quota.mjs` 407/0 incl. `T-identity` |
-| 3 | Server-side authorization (admin) | **PROVEN at the published tip — earlier "DISPROVEN at `main`" was a stale-base error and is WITHDRAWN** | At `6455607` the three tournament tables sat in `DEFAULT_TABLES` `:63` with write policy `full` `:100`, which is what I reported. Published `origin/main` = `35ac9b2` (17 commits ahead) removed them: `TOURNAMENT_TABLES` `ncb/gateway.js:87`, banned at `:165`, refused by the executable branch in `dataGuard` `:1006-1012` and on the public route `:1152-1157`, introduced by commit `1b3759b`. **Executed:** `verify-tournaments-gateway.mjs` **221/0** (refusal logged for read/create/update/delete), `verify-tournaments-integration.mjs` **24/24**, `verify-ncb-gateway.mjs` **132/0**. Admin authority `tournamentAuthorization.js:297-333`. Remaining truth: `dataGuard` still does **no row-level** check (`:1026`/`:1032`/`:1040-1048`) — fine for tournaments because they are banned by name, and the live reason for **P6** on the still-`full` tables |
-| 4 | Resource ownership | **PROVEN (relay) / UNVERIFIED (storage)** | `tournamentAuthorization.js:1190,1212` + store re-assert `tournamentNcbStore.js:488-501`; `clubAuthorization.js:312-321` + the store's `club_scope_mismatch` guard at `clubs/clubNcbStore.js:460, 707, 747` (comment `:705-706`: "Ownership comes from the row, always"); `bridge.js:2562-2564`. Executed `verify-session-quota.mjs` `C-13` (foreign credential id → 403 `CREDENTIAL_FORBIDDEN`, indistinguishable from "no such row"; `C-13b` confirms that refusal charged no quota, contacted no provider and wrote nothing). Storage-layer enforcement NOT TESTED |
+| 3 | Server-side authorization (admin) | **PROVEN at the published tip — earlier "DISPROVEN at `main`" was a stale-base error and is WITHDRAWN** | At `6455607` the three tournament tables sat in `DEFAULT_TABLES` `:63` with write policy `full` `:100`, which is what I reported. Published `origin/main` = `35ac9b2` (17 commits ahead) removed them: `TOURNAMENT_TABLES` `ncb/gateway.js:87`, banned at `:165`, refused by the executable branch in `dataGuard` `:1006-1012` and on the public route `:1152-1157`, introduced by commit `1b3759b`. **Executed:** `verify-tournaments-gateway.mjs` **221/0** (refusal logged for read/create/update/delete), `verify-tournaments-integration.mjs` **24/24**, `verify-ncb-gateway.mjs` **132/0**. Admin authority `tournamentAuthorization.js:297-333`. Remaining truth: `dataGuard` does **no row-level check on read/create/update** (`:1026` name, `:1032` verb, `:1040-1048` id/query/handle) — fine for tournaments because they are banned by name, and the live reason for **P6** on the still-`full` tables. **Correction to my own earlier wording:** delete *is* now row-checked, on two table pairs only (`:1018` blocks `game_analysis_reports`/`replay_attempts` outright; `:1061` runs `guardCallerDelete` `:972-996` on `recorded_hands`/`community_games`). See P6. |
+| 4 | Resource ownership | **PROVEN (relay) for delete, ABSENT for read/update; UNVERIFIED (storage)** | **New at the tip:** `guardCallerDelete` (`ncb/gateway.js:972-996`) is the relay's only true row-level owner comparison — sealed-handle caller id (`:973`), row read (`:978`), id match (`:984`), 403 `ownership_unverifiable` on an empty owner (`:987-989`, fails closed), 403 `not_record_owner` on mismatch (`:991-993`) — but it is reached **only** under `verbName === 'delete'` (`:1061`). Executed `verify-game-delete-bypass.mjs` **20/20**, arm **X1** = "the vendor alone does NOT protect a row", arm 3b = "the block is on DELETE ONLY". Plus `tournamentAuthorization.js:1190,1212` + store re-assert `tournamentNcbStore.js:488-501`; `clubAuthorization.js:312-321` + `clubs/clubNcbStore.js:460, 707, 747`; `bridge.js:2562-2564`; `verify-session-quota.mjs` C-13/C-13b. Storage-layer enforcement NOT TESTED |
 | 5 | Club membership enforcement | **PROVEN (relay)** | collapse-to-null at one point `clubAuthorization.js:653-668`; `isEffectiveMembership` `clubSchema.js:170-171`; per-op rules `:323-326, 328-340, 346-352`; executed `verify-clubs-gateway.mjs` **266/0**. Frontend states itself as non-authoritative: `greta-clubs-prep/src/services/clubAccess.js:4-7`, `clubContracts.js:17-22` |
 | 6 | Tournament participation enforcement | **PROVEN at the published tip** (was "on branch" only) | `origin/main:tournaments/tournamentAuthorization.js:232, 238` `if (status !== 'published') → 'tournament_not_published'`, mapped to 403 at `:784`, inside the single `resolveTournamentAccess` (`:200`) that receives the **stored** row (`:117`, `ownerFromStore`); publish refused unless boards read back verified — `tournamentNcbStore.js:851-857` `publish_refused_unverified`. Executed 221/0 + 24/24 |
 | 7 | Private collection isolation | **APP-ENFORCED ONLY; DISPROVEN at storage; NOT TESTED end-to-end** | Personal library landed at `bm-d-pbn a04fb08` with **no server table** — the adapter fails closed `not_migrated` (`personalPbnStore.js:21, 40, 49`), so today's persistence is device-local localStorage keyed by owner (`:28-31`). Authorisation is the `ownerId` filter on every method (`:31`) with `viewerId === ownerId` (`:59-60`); eight cross-user arms exist (`verifyPersonalPbnLibrary.mjs:266-313, :520`) and arm **12a** (`:662`) is a deliberate plant proving they would fail if the filter were removed — the code itself concludes "the migration requires RLS, not just a filter". For tables that DO exist, the repo states cross-account reads work (`.env.example:466-472`); `verify-ncb-live.mjs:275,280` itself reports `notTested` |
 | 8 | Validation & duplicate protection | **PROVEN in code; DISPROVEN as atomic for clubs** | Board grammar/deck legality `clubs/clubBoardValidator.js:64-110` (13-per-seat `:92`, 52 distinct `:109`, VARCHAR(10) width `:44-51`, `All` refused `:76`); `validateBoardRecord` `tournamentBoardValidator.js:64-127`; in-request dupes `clubBoardValidator.js:138,146`, `tournamentAuthorization.js:597`; publish-time dupes `clubNcbStore.js:720-722`; read-time ambiguity refusal `clubNcbStore.js:784`. But no storage unique backs the club pair → **P2**; only `dedupe_key` is atomic (`ns-tourn-release/.env.example:451-453`) |
 | 9 | Idempotent writes | **PARTLY PROVEN** | No idempotency-key header anywhere (absent). Read-back-after-write `tournamentNcbStore.js:26-30, 545-560`; replay → `{replayed:true}` `:668-700`. Frontend guard is explicitly *not* exactly-once across tabs: `greta-tourn-release/src/services/tournamentRecording.js:558-560` |
 | 10 | Error handling / fail-closed | **PROVEN** | Executed: System AI 32/0 incl. S7 (unreachable/denied/write-refused each keep their own category, stored key+config survive), S5c (denial ≠ absent), S15/S15b (wrong row / two rows refused). 503-vs-401 kept distinct `tournamentAuthorization.js:872-881, 940-944`. Fail-closed quota documented `.env.example:86-89` |
-| 11 | Safe deletion | **PROVEN best-effort; orphans POSSIBLE** | Hard sequential deletes, `tournamentNcbStore.js:468-485` with re-read verification `:475-512`, reports `boardsLeftBehind`/`attemptsLeftBehind` `:528-537`, `write_unverified` `:514-527`; clubs in my own clone: `deleteCollection` `clubs/clubNcbStore.js:744-758` → `removeCollectionRows` `:685-694`, which deletes each board row, collects `leftovers`, then removes the parent, and reports `boardsLeftBehind` + the note "sequential delete; the listed rows remain and need attention" (`:754-756`). No transactions exist (`:24-26`). Unpublish is the soft path (`clubAuthorization.js:898`, `clubNcbStore.js:728-740`, which also invalidates the publish proof at `:737`) |
+| 11 | Safe deletion | **PROVEN best-effort; orphans POSSIBLE; single-row relay deletes now narrowed** | **New at the tip:** generic relay deletes are no longer a free-for-all — `game_analysis_reports` and `replay_attempts` are blocked outright (`ncb/gateway.js:116, :1018`, `game_record_via_admin_route_only`) and must go through `DELETE /games/:id`, which sweeps dependents and verifies removal (`838c295`, `cf70be4`, `c03b22f` "refuse a deletion whose cascade reaches another player's records"); `recorded_hands`/`community_games` keep delete but only on the caller's own row via `guardCallerDelete` (`:972-996`). Executed **20/20** + `verify-game-deletion.mjs` present. Remaining: tournament deletes stay hard and sequential, `tournamentNcbStore.js:468-485` with re-read verification `:475-512`, reporting `boardsLeftBehind`/`attemptsLeftBehind` `:528-537` and `write_unverified` `:514-527`; clubs `clubs/clubNcbStore.js:744-758` → `removeCollectionRows` `:685-694` (collects `leftovers`, then removes the parent; note "sequential delete; the listed rows remain and need attention" `:754-756`). No transactions exist (`:24-26`). Unpublish remains the soft path (`clubAuthorization.js:898`, `clubNcbStore.js:728-740`, invalidating the publish proof at `:737`) |
 
 ### Client-authoritative scoring — the finding most likely to be missed
 Tournament tables carry **no score column** and the routes refuse extra fields, so no tournament score
@@ -566,8 +631,10 @@ All executed offline against in-process fakes; no live NCB, no provider call, no
 > `verify-game-delete-bypass.mjs` **20/20** · `verify-ncb-gateway.mjs` **132/0** (was 123/0 — nine arms
 > added) · `verify-session-quota.mjs` **407/0** including **SR-1…SR-7 7/7** ·
 > `verify-system-ai-credentials.mjs` **32/32** (unchanged) ·
-> `verify-system-ai-ownership.mjs` **43/44 FAIL** — a gate that is **committed on no branch**, run from a
-> copy in my own clone. Logs: `reports\tip-*.log`.
+> `verify-system-ai-ownership.mjs` **44/44 PASS** after committing it here (`b31910c`) and fixing the
+> file-kind bug in its `ORPHAN-3` arm — it was **43/44** while untracked in the owner checkout and while
+> my own `docs/*.md` were being counted as shipped readers.
+> Logs: `reports\tip-*.log`, `reports\f-ownership.log`.
 
 | Gate | Count | Command (as run) |
 |---|---|---|
@@ -600,7 +667,7 @@ artifact, not a defect.
 | Missing / invalid preference handling | **COVERED** — S5, S5b, S5c, S5d, S6, S6b, S13b, S15b; config-refresh 12-13 (`loadFailed` ≠ `unconfigured`) |
 | No unauthorised fallback | **COVERED, including the branch I first called a gap** — S7, S8b, admin-transport G5/G7/G10/G11 (zero requests emitted), paging B1-B6, **and quota-gate SR-1…SR-7 for the `CONFIG_ABSENT` fall-through in both `SYSTEM_AI_REQUIRED` states** (executed 7/7 at the tip). See correction 1 below |
 | Personal AI credential ownership | **COVERED at the relay** — `verify-session-quota.mjs` C-13: naming another account's credential id is refused 403 *identically to "no such row"*, so existence is not observable; code `bridge.js:2562-2564`; `credentialMetadata` field allow-list `bridge.js:2573+` |
-| **Cross-user credential isolation** | **NOT PROVEN for a live table.** A dedicated offline gate exists (`verify-system-ai-ownership.mjs`, 691 lines) but is **committed nowhere** and measures **43/44, VERDICT: FAIL** on its own `ORPHAN-3` arm. See correction 2 below |
+| **Cross-user credential isolation** | **NOT PROVEN for a live table.** The dedicated offline gate (`verify-system-ai-ownership.mjs`, 691 lines) is now **committed in my clone at `b31910c` and reports 44/44**; its `ORPHAN-3` kind-bug was fixed, not disabled, and re-proved falsifiable. It *models* `private` RLS, so the live policy is still unproven. See correction 2 below |
 
 **Corrections to the two gaps above — issued after the base re-derivation at `35ac9b2`.** One is
 withdrawn, one is narrowed. My original wording claimed the fall-through branch had no arm; re-checking
@@ -631,18 +698,24 @@ the published tip rather than my stale base shows that was wrong.
    691 lines, genuinely offline (`NCB_PROXY_BASE = 'https://ncb.test.invalid'`, `globalThis.fetch` replaced),
    which models `private` as the vendor applying `user_id = session_user` itself and pins the transfer of the
    two live configurations plus the two credentials they reference.
-   **But it is committed nowhere.** `git log --all -- verify-system-ai-ownership.mjs` → no commits, and
-   `git cat-file -t 35ac9b2:verify-system-ai-ownership.mjs` fails; it survives only as an **untracked file in
-   the protected owner checkout**. I copied it into my own clone to run it without touching that tree:
-   **43/44, `VERDICT: FAIL`**. The single red arm is
-   `ORPHAN-3 [SRC]`, which expects ≥1 **code** reference to `system_ai_credentials` in `bridge.js` and finds
-   none — and I checked *both* trees: at the tip and in the protected working tree the only two mentions are
-   comment lines (`bridge.js:2371`, `:3753`), the resolver supplying the other reference. The arm's own
-   expectation therefore looks mis-specified for an architecture that deliberately moved table access into
-   `ncb/systemAiCredentials.js` plus the gateway prohibition, rather than indicating a product defect.
-   **I am not reporting that arm as passing and I am not reporting isolation as proven.** It needs its author.
-   *Coordinator action:* **commit that file to a branch** — an untracked gate in a protected tree is evidence
-   nobody else can reproduce, and right now the System AI ownership migration has no runnable committed proof.
+   **RESOLVED AS INSTRUCTED — committed in my clone, not in the protected tree.** It is now tracked on
+   branch `f/security-review-tip` as commit **`b31910c`** (`verify-system-ai-ownership.mjs`), copied
+   read-only from the untracked file in the owner checkout. The protected tree was **not** written to: it
+   still reads `HEAD 6455607`, dirty = 15, and the original file remains there untouched.
+   **`ORPHAN-3` was fixed, not disabled.** The arm asks which *shipped* files hold a CODE reference to
+   `system_ai_credentials`, but its kind filter excluded only `verify-*`, `.env.example` and `REPORT`, so
+   Markdown prose — including this review's own `docs/*.md`, which do name the table — was counted as a
+   reader and `readers.length === 3` could never hold in a documented tree. That is a file-kind bug, not a
+   product defect: in both trees the only `bridge.js` mentions are comment lines (`:2371`, `:3753`), the
+   resolver and gateway supplying the real references. I added exactly one `*.md` exclusion and changed no
+   assertion (`bridgeProse.length === 0`, `resolverCode > 0`, `gatewayCode > 0` all untouched).
+   **Falsifiability re-measured rather than claimed:** clean tree → **44/44 PASS**, arm printing
+   `[bridge.js code lines=0 resolver=1 gateway=1]`; plant `const T = 'system_ai_credentials';` in a scratch
+   `.js` → `ORPHAN-3` **FAIL** + `VERDICT: FAIL`; delete the plant → **44/44 PASS**.
+   **The isolation verdict is unchanged and stays NOT PROVEN offline.** The gate *models* `private` as the
+   vendor applying `user_id = session_user`; it cannot demonstrate a live table's policy, and the repo still
+   documents these tables as `shared_readwrite`. Cross-user credential isolation remains P6 work, and its
+   committed proof is now reproducible by anyone.
 
 Arm counts for scripts I did **not** execute: `greta-clubs-prep/scripts/verifySystemAICredentialPaging.mjs`
 (23 arms, A1-A5/B1-B7/C1-C6/D1-D5) belongs to that tree's older browser-reads-the-credential-table
