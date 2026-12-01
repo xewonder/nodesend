@@ -9,7 +9,7 @@
  *   system_admins            the super-admin registry (R1)
  *   clubs                    one row per club
  *   club_memberships         one row per user, UNIQUE(user_id) — "one club or none"
- *   club_board_collections   a club's draft/published collections
+ *   club_board_collections   a club's draft / published / archived collections
  *   club_collection_boards   the validated boards of one collection
  *
  * NodeSend deliberately owns NO default table names. The tables do not exist yet: they are
@@ -157,6 +157,35 @@ function normalizeFlag(raw) {
 const MEMBERSHIP_STATUSES = Object.freeze(['pending', 'approved', 'rejected', 'removed']);
 const APPROVED_MEMBERSHIP_STATUS = 'approved';
 const ACTIVE_CLUB_STATUS = 'active';
+
+/**
+ * THE COLLECTION LIFECYCLE, in the same shape as the membership one: a stored value that a rule
+ * reads, never a label a screen invents.
+ *
+ *   draft     imported and being prepared. Reachable by that club's admins (preview) and by no
+ *             member: `listPublishedCollections` filters on 'published'.
+ *   published the only state a member can read or play.
+ *   archived  retired content. It is a STATE, not a deletion: the collection row and its board rows
+ *             stay exactly where they are, so an archive is lossless and reversible, and the club's
+ *             admins can still list and preview it. What archiving changes is REACH, and reach is
+ *             decided server-side — the member routes refuse it below the same way they refuse a
+ *             draft, with its own reason name so a retired set is never reported to a player as
+ *             merely "not published yet".
+ *
+ * There is deliberately no 'public': a club collection is club-scoped by definition, and a fourth
+ * value would be a second sharing model nobody asked for.
+ *
+ * `publication_status` is a plain column in NCB, so these three values need NO schema change — the
+ * gap that does need one is the board UNIQUE, recorded in docs/CLUB-MIGRATION-PROPOSAL.md.
+ */
+const COLLECTION_STATUSES = Object.freeze(['draft', 'published', 'archived']);
+const DRAFT_COLLECTION_STATUS = 'draft';
+const PUBLISHED_COLLECTION_STATUS = 'published';
+const ARCHIVED_COLLECTION_STATUS = 'archived';
+
+function isCollectionStatus(value) {
+  return COLLECTION_STATUSES.includes(value);
+}
 
 /**
  * THE ONE DEFINITION of "this user is an active club member": an APPROVED row whose CLUB is ACTIVE.
@@ -411,6 +440,11 @@ module.exports = {
   MEMBERSHIP_UNIQUE_KEY,
   MEMBERSHIP_STATUSES,
   APPROVED_MEMBERSHIP_STATUS,
+  COLLECTION_STATUSES,
+  DRAFT_COLLECTION_STATUS,
+  PUBLISHED_COLLECTION_STATUS,
+  ARCHIVED_COLLECTION_STATUS,
+  isCollectionStatus,
   ACTIVE_CLUB_STATUS,
   CLUB_ACTIVE,
   CLUB_INACTIVE,
