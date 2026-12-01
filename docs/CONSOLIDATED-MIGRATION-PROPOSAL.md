@@ -69,6 +69,26 @@ So any signed-in player can read another account's rows in those two tables thro
 Saying 'the gateway enforces RLS' would be false"*; and `bm-f-sec/bridge.js:3721-3726` —
 *"NOT A SECURITY CLAIM ABOUT NCB. Both tables are `shared_readwrite` at the vendor."*
 
+### 0.1 Every DDL and RLS statement in this file is proposal-only
+
+**No migration, schema change, index, `ALTER`, `CREATE` or RLS-policy change has been applied, and none
+will be applied by this cycle.** All SQL here — §2 items P2, P3, P4, P5, P7, P9, P10 — is a proposal for
+**ChatGPT and the owner** to review and execute. This review performed **no live NCB access of any kind**:
+no reads, no schema queries, no permission probes, no writes, directly, indirectly through NodeSend, or
+through any other connector. The owner's protected checkout was not written to and is unchanged
+(`HEAD 6455607`, dirty = 15).
+
+**And the corollary, which governs how any verification of this document must be read:**
+*administrator-context SQL is not evidence about end-user isolation.* Running a query as an administrator
+or the service account can confirm that a table exists, that a column has a given width, and that a
+unique constraint fires. It **cannot** show that an ordinary signed-in player session is confined to its
+own rows, because an administrator session is by definition not confined. Only the same read performed as
+two different end users distinguishes those claims — and no such probe was made here. So a future
+"verified" note that says *"checked with admin SQL: rows are isolated"* would be proving a different
+proposition than the one §4's RLS-CLAIMED rows need. When the owner applies P6/P8/P10, the closing
+evidence must be an **end-user-session** read, or the item stays NOT TESTED regardless of what admin SQL
+returns.
+
 ---
 
 ## 1. CONFIRMED existing schema
@@ -655,6 +675,182 @@ today's state and no further.
 the only thing standing between two accounts on five of these six tables is a check that currently runs on
 one verb.
 
+### P9 — Widen `tournament_boards.dealer` / `.vulnerability` to `VARCHAR(8)`; `tournaments.description` optional
+**Kind: DDL. REQUIRED before live PBN imports work (agent B's condition a, from `bm-b-ns f1cf33d`).**
+
+> **CONFIRMED vs PROPOSED, separated deliberately — this is the item where my own P2 lesson applies.**
+> After P2 I learned that `.env.example` prose recording an earlier NCB MCP check is **not** code
+> evidence, so the two halves below are labelled differently and neither borrows the other's strength.
+
+**CONFIRMED in shipped code (I opened each line, both writers, at the tip):** the values these columns
+must hold are **full seat names and full vulnerability words**:
+* `clubs/clubBoardValidator.js:36` — `const DEALERS = SEATS`, and `SEATS` at `:35` is
+  `['North','East','South','West']` → **longest value 5 characters**.
+* `clubs/clubBoardValidator.js:37` — `VULNERABILITIES = ['None','NS','EW','Both']` → **longest value 4
+  characters**.
+* `tournaments/tournamentBoardValidator.js:31-32, 76-83` — the tournament validator **imports those exact
+  domains** rather than redefining them, so the same values are what a tournament row stores.
+* Written at `tournaments/tournamentNcbStore.js:634-635` (`[C.boards.dealer]: eq(board.dealer)`) and read
+  back at `:532-533`; the frontend writes the same at `tournamentStore.js:847` via
+  `readSeat(board.dealer)` with `TOURNAMENT_SEATS = ['North','East','South','West']`
+  (`greta-tourn-release/src/services/tournamentStore.js:90`).
+* **So `VARCHAR(8)` is comfortably sufficient: 5 and 4 are the real maxima, with headroom.**
+
+**NOT CONFIRMED — and stated as a derived bound, not a measurement:** the *deployed* column width. The
+only source is agent B's failure analysis, which is explicit about its own limit: the vendor returned
+`value_too_long(Data too long for column 'dealer')` for **all 32** boards including the 4-character
+`East`/`West`, while a modelled width-4 column would have refused only the 16 `North`/`South` rows —
+therefore **≤3 characters**, and "the exact definition is still not inspectable (NCB MCP blocks column
+DDL), so ≤3 is a derived bound, not a measurement of `SHOW CREATE TABLE`"
+(`ns-publish-prep/TOURNAMENT-IMPORT-P0-EVIDENCE.md:161-165`; also `:140, 146-157`).
+`.env.example:440-441` records the columns as present and says "Nothing outstanding", which is
+**contradicted by that failure** — do not treat it as confirmation.
+
+```sql
+-- PROPOSED (owner-executed; proposal-only, see §0 and the banner)
+ALTER TABLE tournament_boards      MODIFY COLUMN dealer        VARCHAR(8) NOT NULL;
+ALTER TABLE tournament_boards      MODIFY COLUMN vulnerability VARCHAR(8) NOT NULL;
+ALTER TABLE tournaments            ADD COLUMN  description     VARCHAR(2000) NULL;   -- OPTIONAL, see below
+```
+
+**Two corrections to the brief I was given, because they change what the DDL must do:**
+1. **`All` and the letters `N/E/S/W` never reach these columns and must not drive the width.** The relay
+   refuses them *before* storage: `invalid_dealer` unless the value is a full name
+   (`tournamentBoardValidator.js:76-77`) and `invalid_vulnerability` unless it is one of the four stored
+   words, with the detail "the importer normalises \"All\" to \"Both\"" (`:79-83`). So widening for
+   `All`/letters is unnecessary — and **normalising to seat codes must NOT be done**, exactly as B
+   concluded: the read path would then reject its own data, because `readSeat` returns null for anything
+   outside the full-name vocabulary (`tournamentStore.js:388, 441, 541`). If a raw `All` is ever seen in
+   storage, that is the **P5** vocabulary bug, not a width problem.
+2. **The width is a real blocker while the description is not,** and the difference is a named fallback:
+   `tournaments.description` is optional-with-known-fallback, not required. When the schema names no such
+   column the store answers `description_unsupported` — detail "the deployment schema names no
+   tournaments.description column; add it or import without a description"
+   (`bm-b-ns/tournaments/tournamentNcbStore.js:611, 895`) — and that reason maps to **503**
+   (`tournamentAuthorization.js:846`). Arm **16h** proves it fails closed: 503 for a NON-empty description
+   **and nothing written** (`bm-b-ns/verify-tournaments-gateway.mjs:2575-2576`). So an empty description
+   works, and a non-empty one is refused loudly rather than silently dropped. **Classify: optional.**
+
+*Ownership semantics:* unchanged — `owner_user_id` on `tournaments` (§1.3), boards inherit their
+tournament's scope; no new owner column is introduced here.
+*Indexes / unique constraints:* none new. The existing
+`UNIQUE(tournament_boards.tournament_id, board_number)` (§1.3) is unaffected by a widening.
+*Migration ordering:* **before** P10 (a scores table for boards that cannot be imported is useless) and
+**before** any live PBN import is advertised. Independent of P8, but see the P8 note at the end — the
+widening does nothing for authorization.
+*Existing-data compatibility:* widening a VARCHAR **cannot truncate or lose data** and needs no backfill
+(`reports/.../NCB-HANDOFF-FINAL-2-tournament-dealer.md:208`). `description` is `NULL`-able and additive,
+so existing rows are untouched and the app keeps answering `description_unsupported` until the column is
+named in `TOURNAMENT_NCB_SCHEMA_JSON` — **the DDL alone is not sufficient; the schema config must name it.**
+*Rollback:* reverting to a narrower VARCHAR is the dangerous direction — it fails if any stored value
+exceeds the old width. Since today's deployed width is already *smaller* than the values being written,
+rollback to it re-breaks imports rather than restoring safety. Treat as effectively one-way and record
+that before applying.
+*Reason it is necessary:* without it, every multi-board PBN import fails at the column rather than at
+validation, with a vendor prose error the user cannot act on. B ships the whole lifecycle otherwise.
+
+### P10 — `tournament_scores`: score-based matchpoint standings
+**Kind: new table (a widening cannot do this). FEATURE ENABLEMENT, not a security fix. Agent B's
+condition c. B ships completion-based standings WITHOUT this table.**
+
+```sql
+-- PROPOSED
+CREATE TABLE tournament_scores (
+    tournament_id      BIGINT      NOT NULL,           -- FK in spirit; NCB REST has no FK
+    board_number       VARCHAR(32) NOT NULL,           -- same width grammar as tournament_boards
+    player_user_id     VARCHAR(64) NOT NULL,           -- the competitor. NOT `user_id`. See below.
+    score              DECIMAL(10,2) NULL,             -- NULL means "board not played". See below.
+    recorded_hand_id   VARCHAR(64) NULL,               -- provenance handle into recorded_hands
+    computed_at        DATETIME      NOT NULL,
+    CONSTRAINT uq_tournament_scores_identity UNIQUE (tournament_id, board_number, player_user_id)
+);
+CREATE INDEX ix_tournament_scores_standings ON tournament_scores (tournament_id, board_number);
+```
+
+**Why that composite UNIQUE *is* the identity.** It is the direct application of the board-identity rule
+this document has repeated: **an external PBN board number is not globally unique.** `board_number` is a
+display label from the file — up to 32 chars, and real ones are dotted-movement numbers or
+session-prefixed labels like `2026-10-11-R1-14` (`tournamentBoardValidator.js` header, `:66-67`). Two
+tournaments both holding board 7 is normal, and the shipped code already documents the consequence:
+"`board_id` alone is therefore not tournament-unique — two tournaments can both hold a board 7"
+(`greta-tourn-release/src/services/tournamentRecording.js:25-34`). So the pair `(tournament_id,
+board_number)` scopes the board, and adding `player_user_id` scopes it to the competitor whose result it
+is. That triple is the only non-spoofable grain a matchpoint percentage can be computed over — and it
+must mirror `UNIQUE(tournament_boards.tournament_id, board_number)` (§1.3) rather than drift from it.
+A **one-column** unique on `board_number`, or on `(tournament_id, board_number)`, would be wrong in two
+opposite ways: the first repeats the `club_collection_boards` defect of **P2**, the second permits only one
+score per board and so cannot express a field at all.
+
+**Ownership semantics — the write path must stay server-only, and there is a hard reason.** B's current
+design deliberately holds no scores at the relay: *"The roster answers completion, not outcome: scores live
+in the gameplay layer's recorded hands, **and this relay does not read them**, so no number here is a claim
+about play quality"* — `basis: 'attempt-rows'` (`bm-b-ns/tournaments/tournamentNcbStore.js:864-866`),
+sorted by `boards_completed`, then `attempts`, then `user_id` as a deterministic tiebreak (`:854`). The
+route is query-free and body-free **by construction** (`tournamentAuthorization.js:114-117`, and `:143`
+`guard: 'manage'`, `ownerFromStore: true`).
+**This table is the first place the relay would touch a score, and the score is browser-derived:**
+`handRecorder.js:482` writes `score: result?.score ?? 0` into `recorded_hands`, a table the generic
+gateway grants `full` to any session (`ncb/gateway.js:148`) with **no server recomputation anywhere**. My
+§4 already flagged that. Therefore:
+* `player_user_id` is the **same** `owner_user_id`-style distinction as §1.3 — `user_id` is NCB's
+  write-stamp and must never be read as the competitor.
+* Inserts/updates must be written **only** by a route that (a) authenticates, (b) confirms the caller
+  actually played that `(tournament, board)` via the existing `tournament_attempts` row, and (c) **recomputes
+  or verifies** the score against the recorded hand rather than accepting a body value. Without (c) the
+  table converts today's honest `basis: 'attempt-rows'` into a **leaderboard anyone can win by PUT-ing a
+  number** — turning a "no claim about play quality" screen into a spoofable ranking. That would be a
+  security *regression*, which is why P8 stays ranked first and P10 is labelled enablement.
+
+**`score` nullability / what an unplayed board means.** `NULL` = **no result recorded**, which must be
+distinct from `0` (a real score of zero: passed out, or a bottom) and from a forfeit. The shipped semantics
+require the distinction: `recorded_hands` already stores `score: null` vs `0`
+(`adminExportService.js:73`), `tournamentRecording.js:662` defaults `score = null`, and forfeits are
+deliberately *taken*, not derived — "a forfeit scores 0 matchpoints … by decree, not by comparison"
+(`greta-tourn-release/src/services/season.js:386-390`; `gameStatus.js:178`
+`forfeitIsWorseThanAnyCompletion()`). Recommend a separate `result_kind` (or reusing a forfeit flag) rather
+than encoding a forfeit as `score = 0`.
+**The trap to carry over, already solved once in this codebase:** `computeMatchpointPercent` returns
+**100 whenever the field has ≤1 score** (`recordedHandsService.js:1001` — `if (!allScores ||
+allScores.length <= 1) return 100`). The season layer documents the consequence and guards it: "a lone
+result on an unplayed board is not a result … the field must hold two real bridge scores" (`:1051-1056`,
+§19). A standings query over this table must apply the same `>= 2 real scores` rule or the first player to
+play an empty board is shown at 100%.
+
+*Indexes:* `uq_tournament_scores_identity` serves upsert and dedupe; `ix_tournament_scores_standings`
+serves the aggregation read (`WHERE tournament_id = ? ORDER BY board_number`). Note the known paging defect
+B already recorded for `tournament_boards`: `board_number` is a **string**, so a server-side sort is
+**lexicographic** — board 1, 10, 11 … 19, 2, 20 (`tournamentStore.js:625-629`), whose stated fix is a
+numeric companion `board_index INT` or a zero-padded label. **Do not re-scores' sort by
+`tournament_scores.board_number` and then complain the standings page oddly; carry whichever choice the
+integrator makes for boards into this table**, and do not paper over it client-side — that file's own note
+says a client re-sort "would only reorder the rows already fetched and hide the problem".
+*Migration ordering:* **after P9** (no scores without importable boards) and **after P8** (the read/update
+exposure must be closed before a table of per-player results becomes reachable through the generic
+gateway — otherwise P8's findings apply to it verbatim and every account could read and rewrite every
+score row). Independent of P2/P3/P5. Add it to the P6 sub-order as **hold**: it must NOT be granted a
+`full` browser policy — declare it **server-only** in `SERVER_ONLY_TABLES`, the same treatment
+`tournament_attempts` gets by name ban, and let it be reachable only through `/tournaments/...`.
+*Existing-data compatibility:* **no backfill source exists.** The relay has never stored scores, so
+tournaments completed before this table lands have **no score rows and cannot acquire them honestly**.
+Consequences to state rather than hide: (1) their standings must render as
+`basis: 'attempt-rows'` — i.e. completion-based — or show an explicit "no score data for this tournament";
+(2) they must **not** be shown a score leaderboard synthesised from `recorded_hands` by a client-side read,
+because that re-imports exactly the unsourced, unverified number §4 warned about; (3) any backfill from
+`recorded_hands.score` would be a *derived* claim the relay cannot verify (that column is browser-written),
+so if the owner wants it, it must be labelled as such on the row, not silently presented as a result.
+Recommend: score standings apply **prospectively only**.
+*Rollback:* `DROP TABLE tournament_scores;` is clean and complete — no other table references it and B's
+completion roster keeps working unchanged, which is the correct rollback property for an enablement item.
+*Reason it is necessary:* nothing else. Completion standings ship without it; this table exists only to
+answer "who actually played well", and it should be applied when the server-side scoring verification in
+the ownership note above is ready, not before.
+
+**Both P9 and P10 are proposal-only.** Nothing in this cycle touches live NCB, applies a migration, or
+changes an RLS policy; the DDL is for ChatGPT/the owner to execute, and **administrator-context SQL used
+to check any of it would prove column shape at best — never end-user RLS isolation** (§0). Neither item
+improves authorization: the moment either table is reachable through the generic gateway it inherits the
+read/update exposure measured in **P8**, which therefore remains the top-ranked item in this document.
+
 ---
 
 ## 3. Migration ordering
@@ -670,6 +866,8 @@ P3  (personal library tables + RLS decision)                  <- #4: feature is 
 P4  (verify created_by_user_id)                               <- independent, cheap
 P7  (club dedupe_key)                                         <- with P2
 P5  (vulnerability CHECK + alias map)                         <- after the board tables are final
+P9  (tournament_boards dealer/vulnerability VARCHAR(8))      <- REQUIRED for live PBN import; blocks B
+P10 (tournament_scores table)                                <- enablement only; strictly AFTER P9 + P8
 P1  (CLOSED in published code; integration check only)        <- verify 1b3759b is an ancestor of each candidate
 ```
 
@@ -834,8 +1032,17 @@ counted as evidence for `main`.
 3. Whether `club_collection_boards` currently holds **duplicate `(collection_id, board_number)`** rows
    (blocks P2) and whether its existing indexes are single-column (blocks the DROP statements).
 4. Whether any production row already carries `vulnerability = 'All'` or `'N-S'` (blocks P5).
-5. Cross-user isolation for **any** table, from an end-user session (§5 gap 1, P6).
-6. Whether `system_ai_config` / `system_ai_credentials` **column types** match the offline fake.
+5. **The actual deployed width of `tournament_boards.dealer` / `.vulnerability` (blocks P9).** Only a
+   *derived upper bound* exists — ≤3 characters, inferred because all 32 boards failed including the
+   4-character `East`/`West`, while a width-4 column would have failed only 16
+   (`ns-publish-prep/TOURNAMENT-IMPORT-P0-EVIDENCE.md:161-165`, which states NCB MCP blocks column DDL
+   inspection). `SHOW CREATE TABLE` as an administrator would settle the width but would **not** settle
+   isolation — see §0.1.
+6. **Cross-user isolation for any table, from an end-user session** (§5 gap 1, P6, P8). This is the
+   single biggest unverifiable item in the document: the exposure is measured against a vendor faked to
+   behave as `shared_readwrite`, which the repo records as measured on 2026-11-17 but which this cycle
+   could not re-observe.
+7. Whether `system_ai_config` / `system_ai_credentials` **column types** match the offline fake.
 7. Whether the frontend still calls the dead `club_boards` name (`clubContracts.js:45`).
 8. Real deletion orphaning — the code *can* leave orphans; whether any exist is unmeasured.
 9. Personal PBN authorization against **real storage** — the domain layer is testable offline and is
