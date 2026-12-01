@@ -1,8 +1,18 @@
 # Agent F — offline verification evidence (2026-12-01)
 
 Clone `C:\Users\denis\Github\bm-f-sec`, branch `f/security-review`.
-**Base SHA `64556073f89ca129ff6fbd276c64ba324396ed52`** (= published NodeSend `6455607`, verified with
-`git rev-parse HEAD` immediately after `git clone C:\Users\denis\Github\NodeSend`).
+**Base SHA `64556073f89ca129ff6fbd276c64ba324396ed52`**, recorded with `git rev-parse HEAD` immediately
+after `git clone C:\Users\denis\Github\NodeSend`.
+
+> **BASE CORRECTION, after the coordinator challenged P1.** `6455607` is **not** the published tip. The
+> real `origin/main` is **`35ac9b2`**, 17 commits ahead; the order's stated "published NodeSend
+> `f162df1`" is not a valid object in this repository at all (`git cat-file -t f162df1` → fatal).
+> This invalidated my P1 headline: tournament gateway authorization is **PROVEN at the tip**, not
+> DISPROVEN. I re-derived and re-ran everything on branch **`f/security-review-tip` = `35ac9b2`**
+> (head `e4e432e`). The cause was trusting the given SHA instead of resolving the remote-tracking ref —
+> **not** a past-tense comment misread, which was the coordinator's hypothesis: I had read the executable
+> array literal at `6455607`, and that literal really did contain the three tables at that commit.
+> Full detail in `CONSOLIDATED-MIGRATION-PROPOSAL.md` §P1.
 
 No application code was edited by this review. The only files added are this record and
 `CONSOLIDATED-MIGRATION-PROPOSAL.md`. **No live NCB access of any kind** — no reads, schema queries,
@@ -75,24 +85,32 @@ explicit count gives **110 PASS / 0 FAIL, `RESULTS: 110/110`**. Corrected in the
 | Tutor credential resolution | PROVEN | S13, S5 |
 | Missing / invalid preference handling | PROVEN | S5, S5b, S5c, S5d, S6, S6b, S13b, S15b; config-refresh 12, 13 |
 | Personal AI credential ownership | PROVEN at the relay | `verify-session-quota.mjs` **C-13** (foreign credential id → 403 `CREDENTIAL_FORBIDDEN`, identical to "no such row") and **C-13b** (no quota charged, no provider contacted, nothing written) |
-| No unauthorised fallback | PROVEN **except one branch** | S7, S8b; admin-transport G5, G7, G10, G11; F8 |
-| **Cross-user credential isolation** | **NO TEST EXISTS** | see below |
+| No unauthorised fallback | **PROVEN, including the branch I first called a gap** | S7, S8b; admin-transport G5, G7, G10, G11; F8; **quota-gate SR-1…SR-7 (7/7 at the tip)** |
+| **Cross-user credential isolation** | **NOT PROVEN for a live table**; a gate exists but is committed nowhere and is 43/44 FAIL | see below |
 
-### The two behaviours with no coverage
+### Corrected gap list (was "two behaviours with no coverage")
 
-1. **Cross-user isolation of `system_ai_credentials` / `system_ai_config`.** No offline arm can prove
-   it, and the repo explains why: both tables are `shared_readwrite` at the vendor, so an authenticated
-   NCB session addressing the API directly can read the ciphertext and overwrite it
-   (`bm-f-sec/bridge.js:3721-3726`, corroborated `.env.example:466-472`). What *is* proven is only that
-   NodeSend routes the browser away from the table (arms S17, S18; `ncb/gateway.js:110-111, 413`).
-   Closing it is the RLS half of proposal item **P6** — not writable as an offline test.
-2. **The `CONFIG_ABSENT` fall-through**, `bm-f-sec/bridge.js:3672-3676`: when no configuration row
-   exists and `SYSTEM_AI_REQUIRED` is unset, the resolver returns `{ system: false, reason: "unconfigured" }`
-   and the request proceeds on **the caller's own credential**. The comment is candid that this is the
-   intended pre-feature status quo and names `SYSTEM_AI_REQUIRED` as the switch that closes it
-   (`:3660-3669`). **No arm in any script I ran exercises this branch.** It is the one path where a
-   System AI request silently becomes a personal-credential request — and also the path where an RLS
-   change would be indistinguishable from "unconfigured", which the code itself admits at `:3686-3690`.
+1. **Cross-user isolation of `system_ai_credentials` / `system_ai_config` — remains the one real gap.**
+   No offline arm can prove a *live* table's policy; the repo states both tables are `shared_readwrite`, so
+   an NCB session addressing the API directly can read the ciphertext and overwrite it
+   (`bridge.js` "NOT A SECURITY CLAIM ABOUT NCB"). What is proven is only that NodeSend routes the browser
+   away from the table (arms S17/S18 + the gateway prohibition). **Newly found:** an offline
+   `verify-system-ai-ownership.mjs` (691 lines, `NCB_PROXY_BASE='https://ncb.test.invalid'`, models
+   `private` as the vendor applying `user_id = session_user`) exists but is **committed on no branch**
+   (`git log --all --` empty; absent from `35ac9b2`) and survives only as an untracked file in the protected
+   checkout. Run from a copy in my own clone: **43/44, VERDICT: FAIL**, red arm `ORPHAN-3 [SRC]`, which
+   expects ≥1 *code* reference to `system_ai_credentials` in `bridge.js`; in both trees the only two
+   mentions are comments (`bridge.js:2371`, `:3753`). Looks like a mis-specified arm rather than a product
+   defect, but **I am not reporting it as passing.** Coordinator action: commit the file.
+2. **~~The `CONFIG_ABSENT` fall-through is untested~~ — WITHDRAWN.** `bridge.js:3744-3745` still has the
+   branch, but `verify-session-quota.mjs` **SR-1…SR-7** exercises it: `withRequired()` (`:2896-2900`) flips
+   `SYSTEM_AI_REQUIRED` per request in one process; SR-1 (`:2903-2910`) asserts the legacy path keeps the
+   caller's key when the flag is unset and config rows are hidden; SR-2 (`:2919-2924`) asserts the identical
+   request with the flag on is refused 503 `system_ai_required_config_missing` with `lastAuth === ''` and
+   `sentCount === 0`; SR-3 (`:2925-2930`) proves it reserved nothing, charged nothing and **added no
+   dispatch carrying the personal key**, counted as a delta because earlier arms legitimately sent that key
+   (`:2915-2918`). SR-4/SR-5 cover the configured and never-opted-in cases. Executed **7/7** within
+   407/407.
    Recommended: an EXEC arm driving `resolveSystemAiAuthority` against a config-absent fake in both
    `SYSTEM_AI_REQUIRED` states, and setting `SYSTEM_AI_REQUIRED=1` before any P6 RLS arm is applied.
 
