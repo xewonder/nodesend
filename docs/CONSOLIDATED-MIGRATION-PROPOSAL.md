@@ -529,10 +529,16 @@ access path, so `private` there breaks the admin routes.
 *Proposal, ordered:*
 1. `ai_provider_credentials_1770000000` → `private`. Compatible with existing data (rows already
    carry `user_id`). Rollback: revert to `shared_readwrite`; the relay's hand filter keeps working.
-2. `user_settings`, `llm_preferences` → `private`. The frontend already filters these reads by
-   `user_id` (`settingsService.js:191, 211`), so a correct row is unaffected; a **foreign or
-   `user_id`-less row becomes invisible instead of readable**, which is the intended change. Audit
-   for such rows first.
+2. ~~`user_settings`, `llm_preferences` → `private`.~~ **DISPROVEN as a safe change — retracted.**
+   My earlier reasoning ("the frontend already filters these reads by `user_id`, so a correct row is
+   unaffected") was wrong: three shipped features **depend on unfiltered cross-account reads** of
+   `user_settings` — `publicProfileService.js:23`, `aiSource.js:554` and `:623` (limit 1000 at `:538`),
+   `recordedHandsService.js:998`, `clubApiTransport.js:101` — plus two by-design indexed cross-account
+   lookups at `userProfileService.js:109, :157`. Arm **R3** executes the break: under `private` the
+   directory scan returns `rows=1 of which own=1`, so every other player silently loses their nickname,
+   season level and roster label. `llm_preferences` is not in that dependency set and may still be
+   narrowed — verify the shipped reads before applying. **Use P8 instead for `user_settings`: keep the
+   cross-account READ, close the cross-account WRITE.**
 3. `recorded_hands`, `community_games`, `replay_attempts`, `game_analysis_reports` → **hold.** These
    have legitimate cross-user reads (share, community, admin export). Do not convert blind.
 4. `ai_quota_*` → **hold**, needs a server-only access path first.
@@ -555,16 +561,112 @@ leftovers are returned rather than assumed gone). Tournaments solved this with
 column, and give the personal library the same from the start (already in P3). *Reason:* without it,
 duplicate protection is a read-then-write race.
 
+### P8 — Extend the `guardCallerDelete` owner check to `read` and `update`  **[THE SECURITY SPINE]**
+**Kind: relay code, not DDL. This is the item that makes tournaments, club collections and the personal
+library safe, because all three sit behind a gateway whose reads are vendor-RLS-only — and P6/arm X1 proved
+vendor RLS is not a defense.**
+
+**The executed basis.** `verify-gateway-read-write-exposure.mjs` (**41/41**, added by this review at the
+tip `35ac9b2`) measures, per table, that B's unfiltered list read returns A's rows
+(`rows=3 sawA=true`), B reads A's row by id (`returned=1`), **B updates A's row and the row really changes
+at the vendor** (`note=written-by-B`), an ownerless row is writable by anyone (`taken=true`), and a
+caller-supplied `user_id` is forwarded verbatim on create (`body.user_id=user-aaaa session=user-bbbb`).
+Three controls make those numbers mean something rather than merely agree with me:
+* **C1** — the harness detects a guard where one exists: the same cross-account *delete* answers 403
+  `not_record_owner` and the row survives. Without C1 the "exposed" results would be unfalsifiable.
+* **C2** — second-order: the *identical* delete sent straight to the vendor **succeeds** (`rowGone=true`),
+  locating the guard in the relay rather than in my fake.
+* **P1** — the plant: flip the vendor to `private` and **every** exposure arm goes quiet. So the arms
+  measure isolation, not my expectation of it.
+
+**All six tables do carry an owner column**, which I verified rather than assumed:
+`user_settings`/`llm_preferences` (`settingsService.js:332-333, 489, 780`), `recorded_hands`
+(`recordedHandsService.js:238, 1222`) and `community_games` (`gateway.js:119`, shipped
+`CALLER_DELETE_OWNER_COLUMN`), `replay_attempts` (`replayEligibility.js:96`), and
+`game_analysis_reports` — where my first grep said "no `user_id`" and was **wrong**: it is set
+dynamically at `gameAnalysisService.js:250` (`params.set('user_id', scopedUser)`), after a client-mismatch
+guard at `:244`. So no table needs a join to find its owner; the check generalises as-is.
+
+**Proposed shape** — generalise the existing function rather than write a second one, so the fail-closed
+rule cannot drift between verbs:
+
+```js
+// ncb/gateway.js — rename and parameterise the existing guardCallerDelete (:972-996).
+async function guardCallerRow({ table, id, ownerColumn, verb, resolved }) {
+  const callerId = String(resolved?.session?.userId ?? '').trim();
+  if (callerId === '') return { status: 401, body: { error: 'invalid_session', reason: 'handle_names_no_account' } };
+  if (!id) return needsScopeDecision({ table, verb, callerId });   // list read: see below
+  const read = await ncb.data('read', table, { id: '', query: `id=${encodeURIComponent(id)}&limit=1`,
+                                             cookie: resolved.cookie });
+  if (read.kind !== 'ok') return { status: 503, body: { error: 'storage_unavailable',
+        detail: 'ownership could not be verified; nothing was returned or written' } };   // fail closed
+  const row = rowsOf(read).find((r) => String(r?.id ?? '') === String(id));
+  if (!row) return { status: 404, body: { error: 'not_found_or_not_yours' } };
+  const owner = String(row?.[ownerColumn] ?? '').trim();
+  if (owner === '') return rowGuardPolicy({ table, verb, owner: '', callerId });          // see OWNERLESS
+  if (owner !== callerId) return verb === 'read'
+    ? { status: 404, body: { error: 'not_found_or_not_yours' } }                            // do not leak existence
+    : { status: 403, body: { error: 'not_record_owner' } };
+  return null;   // ours: allow
+}
+```
+
+Called from `dataGuard`, replacing the two delete-only sites (`:1018`, `:1061`) with a verb table:
+`read` → guard when an `:id` is present; `update` → guard always by `:id`; `delete` → unchanged, plus the
+existing `CALLER_DELETE_BLOCKED` short-circuit; `create` → **strip `user_id` from the forwarded body**
+rather than trusting vendor stamping (arm `T-<table> create` shows it is forwarded verbatim today).
+
+**The fail-closed empty-owner rule, and what it breaks.** The delete guard today answers 403
+`ownership_unverifiable` when the owner column is empty (`:987-989`) — correct for a destructive verb, and
+the arms show such rows are reachable (`taken=true`). Reusing that verbatim for **read** would be a
+regression, not a hardening: every ownerless legacy row would vanish from its owner's own history and from
+admin screens, with a 403 that reads like a permissions bug. Recommend an explicit asymmetry:
+* `update`/`delete` on an ownerless row → **403 `ownership_unverifiable`** (unchanged; still fails closed);
+* `read` of a single ownerless row by id → **allow it but stamp `ownership: "unverified"` on the response**,
+  so a screen can show it and the operator can still find it;
+* list reads → leave unfiltered rows visible only for the tables with a legitimate directory purpose (below),
+  otherwise **inject `user_id=<callerId>` into the forwarded query** — the smallest change that closes the
+  hole without a per-row read fan-out.
+Pre-flight, as the service account (a value audit, never an isolation claim):
+`SELECT COUNT(*) FROM <t> WHERE user_id IS NULL OR user_id = '';` per table.
+
+**What breaks, and it is the reason P6 item 2 is now DISPROVEN.** Three shipped features **depend on
+reading other accounts' `user_settings` rows** and will empty out under `private` RLS:
+`publicProfileService.js:23` (nickname/avatar for Friends and the seat label), `aiSource.js:554` and `:623`
+(admin account directory; `USER_SETTINGS_READ_LIMIT = 1000` at `:538`), `recordedHandsService.js:998`
+(season levels), `clubApiTransport.js:101` (roster names — its own comment at `:94-96` records that an
+earlier `read/user_settings?user_id=` was *replaced* because gate F1b refused that shape). Plus two
+**by-design** cross-account indexed reads at `userProfileService.js:109, :157` (nickname availability).
+Arm **R3** executes the consequence: under `private`, the directory scan returns `rows=1 of which own=1`,
+i.e. every other player silently becomes unnamed. `publicProfileService.js:6-9` already says this in prose —
+`user_settings` is `shared_readwrite`, "any signed-in session may read every row AND write every row …
+NOT a protection NCB enforces".
+
+**Therefore the correct change is asymmetric, not a policy flip:**
+`user_settings` stays **readable across accounts** (it is the public identity table, and projection to
+`nickname`/`display_name`/`avatar_url` is a frontend choice, `:26-33`) but becomes **`create`-only plus
+owner-checked `update`** — no player may write another's settings row. Same for the other five: read is
+scoped by injected `user_id` **except** where a directory purpose is documented.
+*Ordering:* land **before** P6's RLS arms. It is relay-side, so unlike P6 it works whether or not the
+vendor isolates anything — which is precisely what C2 and X1 demonstrate.
+*Rollback:* per-verb, revert the commit; the existing delete guard is untouched, so rollback returns to
+today's state and no further.
+*Reason it is necessary:* B, C and D all assume "the gateway authorizes rows". It does not. Arm C2 shows
+the only thing standing between two accounts on five of these six tables is a check that currently runs on
+one verb.
+
 ---
 
 ## 3. Migration ordering
 
-**Re-ranked after the P1 correction** (P1 withdrew itself, so it no longer heads the list):
+**Re-ranked after the P1 correction and the P8 control** (P1 withdrew itself; P8 now heads the list
+because it is relay-side and therefore holds whatever the vendor does):
 
 ```
-P6  (RLS narrowing on the still-`full` tables)                <- #1: the only open exposure class
-P2  (club composite unique)                                   <- #2: repo says club import is BLOCKED today
-P3  (personal library tables + RLS decision)                  <- #3: feature is device-local until this
+P8  (relay owner check on read/update; strip user_id on create)  <- #1 SECURITY SPINE of B, C and D
+P6  (RLS narrowing — itself now narrowed: NOT user_settings reads) <- #2; must be asymmetric
+P2  (club composite unique)                                   <- #3: repo says club import is BLOCKED today
+P3  (personal library tables + RLS decision)                  <- #4: feature is device-local until this
 P4  (verify created_by_user_id)                               <- independent, cheap
 P7  (club dedupe_key)                                         <- with P2
 P5  (vulnerability CHECK + alias map)                         <- after the board tables are final
