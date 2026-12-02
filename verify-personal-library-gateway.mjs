@@ -894,11 +894,11 @@ if (!fs.existsSync(path.join(feRoot, 'src/services/personalPbnGatewayTransport.j
     JSON.stringify([...new Set(caseShapes.map((row) => row.error))]));
 
   // query smuggling on a personal table: an owner or instance parameter must not change the answer
-  for (const smuggle of ['?owner_user_id=101', '?user_id=101', `?Instance=${encodeURIComponent('other_db')}`, '?key=whatever']) {
+  for (const [smuggleIndex, smuggle] of ['?owner_user_id=101', '?user_id=101', `?Instance=${encodeURIComponent('other_db')}`, '?key=whatever'].entries()) {
     const before = mock.dataLog.length;
     const hit = await fetch(`${BASE}/ncb/data/read/personal_boards${smuggle}`, { headers: { Authorization: 'Bearer tok-userA' } });
     const payload = await hit.json().catch(() => ({}));
-    check(`12g a personal-table read with the smuggled parameter ${smuggle} is still refused pre-dispatch`,
+    check(`12g${smuggleIndex + 1} a personal-table read with the smuggled parameter ${smuggle} is still refused pre-dispatch`,
       (hit.status === 403 && payload.error === PERSONAL_GATEWAY_REFUSAL_NAME) && mock.dataLog.length === before,
       JSON.stringify({ status: hit.status, error: payload.error, calls: mock.dataLog.length - before }));
   }
