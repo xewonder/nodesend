@@ -1062,7 +1062,7 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
    * WHAT THIS DOES NOT DO: it does not learn which LIBRARY a hand id came from. That needs a
    * `recorded_hands` read this mount is forbidden to declare (tournaments/tournamentSchema.js,
    * AGREED_TABLE_ROLES plus the "not one of the agreed three" refusals) or a server-written source
-   * column, which is DDL. See TOURNAMENT-ATTEMPT-PROVENANCE.md.
+   * column, which is DDL. See TOURNAMENT-ATTEMPT-PROVENANCE.md sections 3 and 4.
    */
   async function recordAttempt({ tournamentId, boardNumber, recordedHandId, originalSeat, userId }) {
     const handId = eq(recordedHandId);
@@ -1093,7 +1093,10 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
         if (replayDivergence.length > 0) {
           return {
             error: 'attempt_identity_unverified',
-            detail: `a row was found for that recorded_hand_id but it does not hold the attempt this request authorized (divergent column(s): ${replayDivergence.join(', ')}); no attempt is reported and nothing was deleted`
+            detail: `a row was found for that recorded_hand_id but it does not hold the attempt this request authorized (divergent column(s): ${replayDivergence.join(', ')}); no attempt is reported and nothing was deleted; retrying the same request reaches this same row and answers the same way`,
+            // NOT transient, and the payload has to say so. See the block above the fresh-write guard.
+            retryable: false,
+            requires: 'operator'
           };
         }
         return shapeAttempt(existing, { replayed: true });
@@ -1105,6 +1108,10 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
       ? await one(T.attempts, `${C.attempts.id}=${encodeURIComponent(attemptId)}`)
       : await one(T.attempts, `${C.attempts.recordedHandId}=${encodeURIComponent(handId)}`);
     if (!confirmed || confirmed.unavailable) {
+      // Deliberately WITHOUT `retryable: false`. This is the genuinely-possibly-transient case — a read
+      // that failed or returned nothing — and it is the discriminator that makes the flag mean something
+      // on the two guards below. If every 502 on this path carried the flag, the flag would be a constant
+      // and a client branching on it would learn nothing.
       return { error: 'write_unverified', detail: 'the attempt row could not be read back' };
     }
     // THE POINT OF THIS GUARD: "a row came back" is not "the row that came back is the one this session
@@ -1113,9 +1120,33 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
     // row that had to exist — so nothing here depends on a browser-supplied provenance field.
     const divergence = attemptProvenanceDivergence(confirmed, { tournamentId, boardNumber, recordedHandId: handId, userId });
     if (divergence.length > 0) {
+      /* WHY THE PAYLOAD CARRIES `retryable: false` AND `requires: 'operator'`.
+       *
+       * The status is 502, and a bare 502 reads as "temporarily unavailable, back off and retry". Here
+       * that advice is WRONG in a provable way: the write already landed, the landed row diverges from
+       * what this session was authorized to write, and this method deliberately does NOT delete it
+       * (deleting a row whose owner it cannot establish would be an unauthorized write). So a retry
+       * re-issues the same `recorded_hand_id`, UNIQUE(recorded_hand_id) fires, the replay lookup finds
+       * THAT SAME ROW, the same divergence test runs against the same stored values, and the answer is
+       * the same 502 — for as long as the row stands. The retry cannot succeed; only an operator acting
+       * on storage can end it. Arm `V8` measures that loop rather than asserting it.
+       *
+       * This is the same distinction the game-deletion work recorded for this repository
+       * (ADMIN-GAME-DELETION-EVIDENCE.md §3): a transport failure means storage was never consulted and
+       * "try later" is right, while a refusal where storage ANSWERED is not a wait — mapping the second
+       * onto a service-unavailable shape "would tell an administrator to wait for something that will
+       * never recover". The status stays 502 (the fault is on the storage/relay side, not the caller's,
+       * so a 4xx would blame the player for it); what was missing was the machine-readable signal that
+       * this one is terminal. `requires` names who can end it, so a client does not have to parse prose.
+       *
+       * Additive only, following `failedBoardNumbers` at tournamentAuthorization.js:876-878: the
+       * `{error, detail}` envelope every caller already depends on is unchanged.
+       */
       return {
         error: 'attempt_identity_unverified',
-        detail: `the attempt row read back does not match what this session was authorized to write (divergent column(s): ${divergence.join(', ')}); it is not reported as a recorded attempt, and it is left in storage for an operator because this request cannot tell whose row it is`
+        detail: `the attempt row read back does not match what this session was authorized to write (divergent column(s): ${divergence.join(', ')}); it is not reported as a recorded attempt, and it is left in storage for an operator because this request cannot tell whose row it is; retrying the same request reaches this same row and answers the same way`,
+        retryable: false,
+        requires: 'operator'
       };
     }
     return shapeAttempt(confirmed);

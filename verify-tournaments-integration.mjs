@@ -151,7 +151,19 @@ const policy = { rls: 'private', signIns: 0, failSignIn: false, failData: false,
    * suite would credit the relay with a check it never runs — the exact failure mode arms N1/N4 exist
    * for elsewhere in this file. Null means the vendor stores what it was sent.
    */
-  corruptAttemptRow: null };
+  corruptAttemptRow: null,
+  /*
+   * (h3) Table names whose READ the vendor refuses while WRITES still succeed. This is the transient
+   * class — storage was reached and the read failed — as opposed to `corruptAttemptRow`, the terminal
+   * class (storage answered, and answered with a row that is not the authorized one). Arm V9 needs the
+   * two side by side: without a transient case that does NOT carry `retryable:false`, the flag is a
+   * constant on every 502 and a client branching on it would learn nothing.
+   */
+  failReadTables: new Set(),
+  /* (h3) See the read filter: model MySQL's default case-insensitive collation on the attempts
+     `recorded_hand_id` lookup, which is how a replay read can find a row the relay's own comparison
+     considers divergent. Off by default, so every other arm sees exact matching. */
+  caseInsensitiveHandIdRead: false };
 /*
  * THE VENDOR'S UNIQUE INDEXES, modelled. `tournaments/tournamentSchema.js:119-122` declares the three
  * the authorization model depends on, and `tournamentNcbStore.js:1018` turns a vendor duplicate
@@ -167,7 +179,14 @@ const VENDOR_UNIQUE = {
 const vendorUniqueViolation = (table, body) => {
   if (!policy.unique || !VENDOR_UNIQUE[table] || !body) return null;
   for (const fields of VENDOR_UNIQUE[table]) {
-    const clash = rows[table]?.find?.((row) => fields.every((f) => String(row[f] ?? '') === String(body[f] ?? '')));
+    // ONE collation for the whole vendor model. A UNIQUE index in MySQL uses the column's collation, so a
+    // deployment whose READS compare case-insensitively cannot have an EXACT-matching unique index. When
+    // the rig applied the flag to reads only, a case-variant retry inserted a SECOND row and answered 200 —
+    // a defect in this file, not in the relay, and arm V10 measured that artifact before this line existed.
+    const sameValue = (row, f) => (policy.caseInsensitiveHandIdRead && table === 'tournament_attempts' && f === 'recorded_hand_id')
+      ? String(row[f] ?? '').toLowerCase() === String(body[f] ?? '').toLowerCase()
+      : String(row[f] ?? '') === String(body[f] ?? '');
+    const clash = rows[table]?.find?.((row) => fields.every((f) => sameValue(row, f)));
     if (clash) return `Duplicate entry '${fields.map((f) => body[f]).join('-')}' for key '${table}.${fields.join('_')}'`;
   }
   return null;
@@ -229,6 +248,11 @@ globalThis.fetch = async (url, init = {}) => {
       filters[key] = value;
     }
     if (action === 'read') {
+      // The transient-read class (arm V9): the vendor was reached and refused THIS table's read, while
+      // writes to it succeeded. Ordered before the row-matching so it models a refusal, not an emptiness.
+      if (policy.failReadTables.has(table)) {
+        return json({ status: 'failed', error: 'read refused by vendor' }, 500);
+      }
       // THE MODELLED POLICY. `private` is what the tournament and authority tables run under: a read
       // returns only rows the reading account owns. Note what that does to a MISSING authority row —
       // it is not an error, it is an empty success, which is why the mask has a negative control
@@ -236,7 +260,14 @@ globalThis.fetch = async (url, init = {}) => {
       const visible = policy.rls === 'private' && PRIVATE_TABLES.has(table)
         ? list.filter((row) => String(row.user_id ?? '') === SERVICE_ID)
         : list.slice();
-      const found = visible.filter((row) => Object.entries(filters).every(([k, v]) => String(row[k] ?? '') === v));
+      const found = visible.filter((row) => Object.entries(filters).every(([k, v]) =>
+        // (h3) MySQL's default collation compares case-INSENSITIVELY, so a `recorded_hand_id` filter can
+        // locate a stored row whose value differs in case from what was searched. That is precisely the
+        // state in which the relay's own case-sensitive `eq()` comparison sees a divergence the vendor
+        // happily matched — the only reachable route into the replay-branch guard. Arm V10 needs it.
+        policy.caseInsensitiveHandIdRead && table === 'tournament_attempts' && k === 'recorded_hand_id'
+          ? String(row[k] ?? '').toLowerCase() === String(v).toLowerCase()
+          : String(row[k] ?? '') === v));
       const limit = Number(searchParams.get('limit'));
       return json({ status: 'success', data: Number.isFinite(limit) && limit > 0 ? found.slice(0, limit) : found });
     }
@@ -812,6 +843,11 @@ for (const [label, corrupt, expectName] of [
       && r.body?.data === undefined && !JSON.stringify(r.body ?? {}).includes('replayed'),
     `${r.status}/${r.body?.error} data=${JSON.stringify(r.body?.data ?? null).slice(0, 90)}`);
   if (label === 'V2') {
+    check('V2d. the 502 is SELF-DESCRIBING: retryable:false and requires:operator ride the payload, because a retry re-reads the retained row and answers identically — a bare 502 would tell the player to wait for something that cannot recover',
+      r.body?.retryable === false && String(r.body?.requires ?? '') === 'operator'
+        && r.status === 502 && String(r.body?.error) === 'attempt_identity_unverified'
+        && typeof r.body?.detail === 'string' && /retrying the same request/i.test(r.body.detail),
+      JSON.stringify({ status: r.status, error: r.body?.error, retryable: r.body?.retryable ?? '(absent)', requires: r.body?.requires ?? '(absent)' }));
     check('V2b. the guard names the DIVERGING COLUMN and never echoes the foreign row\'s values into the answer',
       typeof r.body?.detail === 'string' && r.body.detail.includes('player_user_id')
         && !JSON.stringify(r.body).includes('"7"'),
@@ -836,6 +872,74 @@ check('V7. LIMITATION, MEASURED: the refusal stops the REPORT, not the ROW — a
   residueRoster.status === 200 && String(residueRoster.body?.data?.basis) === 'attempt-rows'
     && (residueRoster.body?.data?.participants ?? []).some((p) => String(p.user_id) === '7'),
   `roster=${JSON.stringify((residueRoster.body?.data?.participants ?? []).map((p) => p.user_id))}`);
+
+/*
+ * THE RETRY LOOP, MEASURED (h3 audit finding 2). A bare 502 invites a retry; the finding was that this
+ * refusal cannot recover by retrying, because the divergent row is deliberately retained.
+ *
+ * MEASUREMENT CORRECTED THE PREDICTION, and the correction is kept visible. The expectation was "the same
+ * 502 forever, via the replay branch". What actually happens is: the FIRST request gets 502
+ * `attempt_identity_unverified`; the SECOND and every later one hit UNIQUE(recorded_hand_id), the replay
+ * lookup finds the retained row, its player column does not equal the session's, so the PRE-EXISTING
+ * equality test routes it to 400 `bad_request` — "already recorded as a different attempt" — and my
+ * divergence guard is never reached. Different name, same verdict for the caller: never a success, never a
+ * second row, and crucially NEVER A "WAIT" ANSWER. The property the audit asked for is therefore not
+ * "the flag repeats" but "no answer in the sequence tells the caller to wait for something that cannot
+ * recover" — and the 400 is a definitive statement about storage, not a service-unavailable mask. That is
+ * the standing rule satisfied by a different route than predicted.
+ */
+const loopId = await attemptSet();
+policy.corruptAttemptRow = () => ({ player_user_id: '7' });
+const loop1 = await postAttempt(loopId, '9180');
+const loop2 = await postAttempt(loopId, '9180');
+const loop3 = await postAttempt(loopId, '9180');
+policy.corruptAttemptRow = null;
+check('V8. THE RETRY IS TERMINAL, MEASURED (and the predicted mechanism was corrected by the measurement): first request 502 attempt_identity_unverified + retryable:false, later ones 400 bad_request naming the retained row — no answer ever reports success, no second row is written, and NOTHING in the sequence says "wait"',
+  loop1.status === 502 && String(loop1.body?.error) === 'attempt_identity_unverified'
+    && loop1.body?.retryable === false && String(loop1.body?.requires ?? '') === 'operator'
+    && [loop2, loop3].every((r) => r.status === 400 && String(r.body?.error) === 'bad_request'
+      && /already recorded as a different attempt/.test(String(r.body?.detail ?? '')))
+    && rows.tournament_attempts.length === 1
+    && [loop1, loop2, loop3].every((r) => r.body?.retryable !== true && r.status !== 200),
+  `answers=${JSON.stringify([loop1, loop2, loop3].map((r) => [r.status, r.body?.error, r.body?.retryable ?? '(absent)']))} rows=${rows.tournament_attempts.length}`);
+
+/*
+ * V10 proves the replay-branch divergence guard (tournamentNcbStore.js:1092) is REACHABLE CODE and not a
+ * decoration. Under V8's exact-match vendor it is unreachable (the equality test routes those cases to
+ * 400 first), so the arm models MySQL's default case-insensitive collation: the vendor FINDS a row whose
+ * stored `recorded_hand_id` differs in case from the search, the three identity equalities pass, and the
+ * fourth comparison — the relay's own case-sensitive `eq()` — sees the divergence. That is the only shape
+ * in which a "replay" can be a lie, and it is refused terminally.
+ */
+const replayId = await attemptSet();
+policy.caseInsensitiveHandIdRead = true;
+policy.corruptAttemptRow = () => ({ recorded_hand_id: '9181-LOUD' });
+const replayFresh = await postAttempt(replayId, '9181-loud');
+policy.corruptAttemptRow = null;
+const replayAgain = await postAttempt(replayId, '9181-loud');
+policy.caseInsensitiveHandIdRead = false;
+check('V10. the replay-branch guard is REACHABLE, not dead code: when a case-insensitive vendor lookup finds the retained row but the relay\u2019s own comparison sees a divergent recorded_hand_id, the "replay" is refused as attempt_identity_unverified with retryable:false instead of being confirmed',
+  replayAgain.status === 502 && String(replayAgain.body?.error) === 'attempt_identity_unverified'
+    && replayAgain.body?.retryable === false && String(replayAgain.body?.requires ?? '') === 'operator'
+    && /a row was found for that recorded_hand_id/.test(String(replayAgain.body?.detail ?? ''))
+    && !JSON.stringify(replayAgain.body ?? '').includes('"replayed":true'),
+  `first=${JSON.stringify([replayFresh.status, replayFresh.body?.error, replayFresh.body?.retryable ?? '(absent)'])} retry=${JSON.stringify([replayAgain.status, replayAgain.body?.error, replayAgain.body?.retryable ?? '(absent)'])} detail=${String(replayAgain.body?.detail ?? '').slice(0, 120)}`);
+
+/*
+ * THE DISCRIMINATOR. If EVERY 502 on this path carried retryable:false, the field would be a constant and
+ * a client branching on it would learn nothing — and the genuinely-transient case (storage reached, read
+ * failed) would be reported as terminal, which is the opposite of the standing rule. So the read-failure
+ * 502 must NOT claim the flag.
+ */
+const transientId = await attemptSet();
+policy.failReadTables = new Set(['tournament_attempts']);
+const transientWrite = await postAttempt(transientId, '9190');
+policy.failReadTables = new Set();
+check('V9. DISCRIMINATOR, not a constant: the genuinely-transient 502 (write landed, the read-back FAILED) still answers write_unverified and does NOT claim retryable:false — so a client that branches on the flag distinguishes "wait" from "an operator must act"',
+  transientWrite.status === 502 && String(transientWrite.body?.error) === 'write_unverified'
+    && transientWrite.body?.retryable === undefined && transientWrite.body?.requires === undefined
+    && rows.tournament_attempts.length === 1,
+  JSON.stringify({ status: transientWrite.status, error: transientWrite.body?.error, retryable: transientWrite.body?.retryable ?? '(absent)', requires: transientWrite.body?.requires ?? '(absent)', rows: rows.tournament_attempts.length }));
 
 // ── teardown and verdict ───────────────────────────────────────────────────────────────────────
 await new Promise((resolve) => server.close(resolve));

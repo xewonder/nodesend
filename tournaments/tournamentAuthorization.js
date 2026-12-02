@@ -876,6 +876,16 @@ function respondStoreResult(res, payload) {
       if (Array.isArray(payload.failedBoardNumbers) && payload.failedBoardNumbers.length > 0) {
         body.failedBoardNumbers = payload.failedBoardNumbers.slice(0, 100).map((n) => String(n));
       }
+      /* Terminal-vs-transient, as DATA, on the one refusal where a retry provably cannot help.
+         `attempt_identity_unverified` answers 502, which a client reads as "back off and retry" — but the
+         divergent row is deliberately left in storage, so a retry re-reads that same row and answers the
+         same way forever. The store states `retryable: false` on exactly that refusal and states NOTHING on
+         the read-failure 502, which makes the field a discriminator rather than a constant. Forwarded only
+         when the store actually took a view, and only when it is a boolean, so a store that has not decided
+         cannot be made to look as if it has. Same additive rule as `failedBoardNumbers` above: the
+         `{error, detail}` envelope callers already parse is unchanged. */
+      if (typeof payload.retryable === 'boolean') body.retryable = payload.retryable;
+      if (typeof payload.requires === 'string' && payload.requires !== '') body.requires = payload.requires;
       return void res.status(status).json(body);
     }
   }
