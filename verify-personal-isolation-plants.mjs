@@ -132,9 +132,14 @@ function gateRun() {
   const out = `${run.stdout || ''}${run.stderr || ''}`;
   const verdict = /RESULTS: (\d+)\/(\d+)/.exec(out);
   const failed = [...out.matchAll(/^ {2}FAILED: ([^\s]+)/gm)].map((m) => m[1]);
+  // The ids that ACTUALLY EXECUTED. Without this, an arm that never ran (a blocked section, a skipped
+  // fixture) is indistinguishable from an arm that ran and passed, and a plant could be credited as
+  // "caught" while the expected arm simply did not exist in that run. This happened on the D+E merged
+  // tree, where section 10 was blocked and 10m was reported green although it never executed.
+  const ran = new Set([...out.matchAll(/^(?:PASS|FAIL)\s+([^\s]+)/gm)].map((m) => m[1]));
   // the whole failure line, id + assertion detail, so a red can be triaged from this log alone
   const failedDetail = [...out.matchAll(/^ {2}FAILED: (.+)$/gm)].map((m) => m[1].trim().slice(0, 300));
-  return { verdict: verdict ? `${verdict[1]}/${verdict[2]}` : '(NO VERDICT TOKEN)', failed, failedDetail, out };
+  return { verdict: verdict ? `${verdict[1]}/${verdict[2]}` : '(NO VERDICT TOKEN)', failed, failedDetail, ran, out };
 }
 
 // PRECONDITION: every plant target must be at its committed bytes before anything is measured. A run
@@ -205,16 +210,22 @@ for (const plant of PLANTS) {
   }
   const run = gateRun();
   const hit = plant.expect.filter((arm) => run.failed.includes(arm));
-  const missed = plant.expect.filter((arm) => !run.failed.includes(arm));
+  // An arm that never executed is NOT an arm that passed. On the D+E merged tree section 10 is blocked
+  // when the frontend clone is not adjacent, so 10m did not run at all — and the earlier version of this
+  // line reported it as "stillGreen", which would have let a plant be scored against an arm that exists
+  // only in some trees.
+  const notRun = plant.expect.filter((arm) => !run.ran.has(arm));
+  const missed = plant.expect.filter((arm) => run.ran.has(arm) && !run.failed.includes(arm));
   // restore from the captured bytes, never from a re-write of the source
   fs.writeFileSync(abs, original);
   const restored = sha(fs.readFileSync(abs)) === sha(original);
   const gitClean = execFileSync('git', ['status', '--porcelain', '--', plant.file], { cwd: ROOT, encoding: 'utf8' }).trim() === '';
+  // Conclusive only if every expected arm RAN and every one of them REDDENED, and the bytes went back.
+  const ok = hit.length === plant.expect.length && notRun.length === 0 && missed.length === 0 && restored && gitClean;
   // GATE THE NEXT PLANT ON THIS ONE'S RESTORE. P4 and P6 both mutate personalAuthorization.js, and P5 and
   // P7 both mutate personalNcbStore.js, so every anchor after the first on a shared file is matched
-  // against bytes a previous plant wrote and put back. If that put-back drifted by a byte, the next
-  // anchor misses and the plant goes inert while the rest of the run still prints CONCLUSIVE. So a
-  // failed restore STOPS the run instead of continuing on a corrupted baseline.
+  // against bytes a previous plant wrote and put back. A silent put-back drift makes the next plant inert
+  // while the rest of the run still prints CONCLUSIVE, so a failed restore STOPS the run.
   if (!restored || !gitClean) {
     say(`PLANT ${plant.id}  ${ok ? 'CONCLUSIVE' : 'INCONCLUSIVE'}  ${plant.file}  "${plant.label}"`);
     say(`ABORT  restore drift after ${plant.id}: identical-to-pre-plant=${restored} git-clean=${gitClean} — refusing to run the remaining plants on bytes a previous plant did not put back`);
@@ -222,10 +233,9 @@ for (const plant of PLANTS) {
     process.exitCode = 1;
     process.exit(1);
   }
-  const ok = hit.length === plant.expect.length && restored && gitClean;
   if (ok) conclusive += 1; else inconclusive += 1;
   say(`PLANT ${plant.id}  ${ok ? 'CONCLUSIVE' : 'INCONCLUSIVE'}  ${plant.file}  "${plant.label}"`);
-  say(`        gate=${run.verdict}  expectedRed=[${plant.expect.join(', ')}]  observedRed=[${hit.join(', ') || 'NONE'}]  stillGreen=[${missed.join(', ') || '-'}]`);
+  say(`        gate=${run.verdict}  expectedRed=[${plant.expect.join(', ')}]  observedRed=[${hit.join(', ') || 'NONE'}]  stillGreen=[${missed.join(', ') || '-'}]  didNotRun=[${notRun.join(', ') || '-'}]`);
   say(`        ${plant.why}`);
   say(`        restored-bytes=${restored ? 'TRUE' : 'FALSE'} sha=${sha(original)}  git-clean=${gitClean ? 'TRUE' : 'FALSE'}`);
 }
