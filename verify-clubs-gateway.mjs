@@ -191,6 +191,12 @@ const TABLE_COLUMNS = {
 // every read of a table would trip the membership read that runs before the list read, and the arm
 // would then be measuring a different refusal than the one it names.
 let clubReadRefusal = null;
+// Set to make the mock IGNORE the publication-status filter and answer every collection row of the
+// club anyway. This is a measured behaviour of the live proxy, not a hypothetical: the relay's own
+// reads are re-checked on the row precisely because a filter can come back unapplied, and without
+// this knob the row re-check is unobservable — the query filter alone would make any archive-
+// leakage arm pass for the wrong reason.
+let ignoreCollectionStatusFilter = false;
 
 const realFetch = globalThis.fetch;
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
@@ -274,6 +280,11 @@ globalThis.fetch = async (url, init = {}) => {
         filters[key] = value;
       }
       let found = rows.filter((row) => matches(row, filters));
+      if (ignoreCollectionStatusFilter && table === 'club_board_collections' && 'publication_status' in filters) {
+        // The filter was SENT and NOT APPLIED: answer as though it had never been there.
+        const { publication_status, ...rest } = filters;
+        found = rows.filter((row) => matches(row, rest));
+      }
       if (table === 'club_collection_boards' && hideBoardReads > 0) {
         hideBoardReads -= 1;
         found = [];
@@ -560,6 +571,10 @@ const CLUB_SURFACE = [
   { name: 'club 10 import', method: 'POST', path: '/clubs/10/board-collections', body: { name: 'nope', boards: [legalBoard(1)] } },
   { name: 'start a published board', method: 'POST', path: '/clubs/collections/c-pub/boards/1/start', body: { original_seat: 'North' } },
   { name: 'publish a collection', method: 'POST', path: '/clubs/collections/c-pub/publish' },
+  // The two transitions added by the archive lifecycle ride the same battery, so a state that must
+  // not administer can never reach them by being left off a new route.
+  { name: 'archive a collection', method: 'POST', path: '/clubs/collections/c-pub/archive' },
+  { name: 'restore a collection', method: 'POST', path: '/clubs/collections/c-pub/restore' },
   { name: 'create a club', method: 'POST', path: '/clubs', body: { name: 'Nope CC' } }
 ];
 const NONE_TOKEN = 'tok-noclub';
@@ -1297,7 +1312,11 @@ const CLIENT_EXPECTED = Object.freeze([
   'GET /clubs/options', 'GET /me/club', 'POST /me/club', 'DELETE /me/club',
   'GET /clubs/:clubId/board-collections', 'POST /clubs/:clubId/board-collections',
   'PATCH /clubs/collections/:collectionId', 'POST /clubs/collections/:collectionId/publish',
-  'POST /clubs/collections/:collectionId/unpublish', 'DELETE /clubs/collections/:collectionId',
+  'POST /clubs/collections/:collectionId/unpublish',
+  // Retirement and restore, declared on both sides: an operation the client can call must be served
+  // here, and a route served here must be named in the client contract (arm 10d).
+  'POST /clubs/collections/:collectionId/archive', 'POST /clubs/collections/:collectionId/restore',
+  'DELETE /clubs/collections/:collectionId',
   'GET /me/club/board-collections', 'GET /clubs/collections/:collectionId/boards',
   'POST /clubs/collections/:collectionId/boards/:boardNumber/start'
 ]);
@@ -1417,9 +1436,14 @@ check('10g. the nested surface is exactly the declared bootstrap route, and noth
 check('10h. the bootstrap is not part of the permanent client contract',
   !CLIENT_EXPECTED.some((route) => /bootstrap/.test(route)) && !declared.some((route) => /bootstrap/.test(route)),
   'bootstrap must not appear in CLUB_ROUTES or the client list');
-check('10i. /health.clubs.routes counts the contract routes plus the one server-only addition',
-  (bridge.clubHealth(bridge.clubMount).routes === 22) && mounted.length === 22,
-  `health=${bridge.clubHealth(bridge.clubMount).routes} mounted=${mounted.length}`);
+// The count used to be the literal 22, which is a number that has to be remembered. It is now
+// DERIVED from the two lists that define the surface, so the arm still reddens on the failure it was
+// written for — a health view that miscounts what is mounted — and it reddens on a new route too,
+// because a route added to the mount without being added to a list makes the two disagree.
+check('10i. /health.clubs.routes counts the contract routes plus exactly the declared server-only additions',
+  bridge.clubHealth(bridge.clubMount).routes === mounted.length
+  && mounted.length === CLIENT_EXPECTED.length + SERVER_ONLY_ROUTES.length,
+  `health=${bridge.clubHealth(bridge.clubMount).routes} mounted=${mounted.length} client=${CLIENT_EXPECTED.length} serverOnly=${SERVER_ONLY_ROUTES.length}`);
 // The player gateway is a SECOND mounted router, and this gate is where a relay-wide mount inventory
 // lives. Excluding it silently would defeat the purpose of 10b; naming it means a third router — or a
 // gateway that grew a route outside its own gate — still reddens an arm here. The count is asserted
@@ -2708,6 +2732,203 @@ check('18r. a collections mapping without created_by_user_id is refused at boot 
     `${crossAdmin.status}/${plainMember.status}/${anonMember.status} reads=${deniedReads.length}`);
   await denied.close();
 }
+
+// ── 24. the archive lifecycle, the board counts, and who is NOT allowed to use either ──────
+//
+// Publishing is only half of a content lifecycle: an operator must be able to take a set back out of
+// reach WITHOUT destroying it, and a member list must say how much is actually there. Both are tested
+// here over HTTP against the real mount, because the thing being claimed is not "a function returns a
+// value" but "a caller who is not entitled to this cannot make it happen, and a caller who IS cannot
+// be told a lie about what exists".
+//
+// THE ACCESS ARMS BELOW PROBE THE ENDPOINTS DIRECTLY. A hidden button is not authorization: the
+// client's pause flag, its role checks and its rendering policy are all absent from this process, so
+// every refusal measured here is the server deciding on its own.
+const ARCHIVE_NAME = 'Retired round';
+const archiveImport = await ask('POST', '/clubs/10/board-collections', {
+  token: 'tok-admin10', body: { name: ARCHIVE_NAME, boards: [legalBoard(901), legalBoard(902), legalBoard(903)] }
+});
+const archiveId = archiveImport.body?.data?.id;
+check('24a. the archive fixture is a verified draft whose count the import itself reports',
+  archiveImport.status === 200 && archiveImport.body?.data?.status === 'draft'
+  && archiveImport.body?.data?.board_count === 3 && archiveImport.body?.data?.verified === true
+  && Boolean(archiveId),
+  `${archiveImport.status} ${archiveImport.text.slice(0, 160)}`);
+
+const archivePublished = await ask('POST', `/clubs/collections/${archiveId}/publish`, { token: 'tok-admin10' });
+const memberSeesPublished = await ask('GET', '/me/club/board-collections', { token: 'tok-member10' });
+check('24b. publishing makes it reachable, and the member list reports its board count',
+  archivePublished.status === 200 && archivePublished.body?.data?.status === 'published'
+  && (memberSeesPublished.body?.data ?? []).some((row) => row.id === String(archiveId) && row.board_count === 3),
+  `${archivePublished.status} ${JSON.stringify(memberSeesPublished.body?.data)}`);
+
+const archived = await ask('POST', `/clubs/collections/${archiveId}/archive`, { token: 'tok-admin10' });
+const archivedRow = tables.club_board_collections.find((row) => String(row.id) === String(archiveId));
+const archivedBoards = tables.club_collection_boards.filter((row) => String(row.collection_id) === String(archiveId));
+check('24c. archive answers with the new status and the row really holds it',
+  archived.status === 200 && archived.body?.data?.status === 'archived'
+  && archivedRow?.publication_status === 'archived',
+  `${archived.status} ${JSON.stringify(archivedRow)}`);
+check('24d. archiving destroys nothing: the collection row and all three board rows are still there',
+  Boolean(archivedRow) && archivedBoards.length === 3,
+  `boards=${archivedBoards.length} row=${Boolean(archivedRow)}`);
+
+const memberListAfterArchive = await ask('GET', '/me/club/board-collections', { token: 'tok-member10' });
+check('24e. an archived collection leaves the member list on the very next read (no cache to wait out)',
+  memberListAfterArchive.status === 200
+  && !(memberListAfterArchive.body?.data ?? []).some((row) => row.id === String(archiveId)),
+  JSON.stringify((memberListAfterArchive.body?.data ?? []).map((row) => row.id)));
+
+const memberArchivedBoards = await ask('GET', `/clubs/collections/${archiveId}/boards`, { token: 'tok-member10' });
+check('24f. a member reading an archived set is refused, and the refusal NAMES the reason',
+  memberArchivedBoards.status === 403 && memberArchivedBoards.body.error === 'collection_archived',
+  `${memberArchivedBoards.status} ${memberArchivedBoards.text.slice(0, 150)}`);
+
+const memberArchivedStart = await ask('POST', `/clubs/collections/${archiveId}/boards/901/start`, {
+  token: 'tok-member10', body: { original_seat: 'North' }
+});
+check('24g. an archived board cannot be put into play, and no deal is handed back',
+  memberArchivedStart.status === 403 && memberArchivedStart.body.error === 'collection_archived'
+  && memberArchivedStart.body?.data === undefined,
+  `${memberArchivedStart.status} ${memberArchivedStart.text.slice(0, 150)}`);
+
+const adminArchivedPreview = await ask('GET', `/clubs/collections/${archiveId}/boards`, { token: 'tok-admin10' });
+const adminListAfterArchive = await ask('GET', '/clubs/10/board-collections', { token: 'tok-admin10' });
+const adminRowAfterArchive = (adminListAfterArchive.body?.data ?? []).find((row) => row.id === String(archiveId));
+check('24h. the owning club admin keeps the read-only preview, so a retirement is reviewable',
+  adminArchivedPreview.status === 200 && adminArchivedPreview.body.data.length === 3,
+  `${adminArchivedPreview.status} ${adminArchivedPreview.text.slice(0, 120)}`);
+check('24i. the admin list still reports the archived set with its status and its count',
+  adminRowAfterArchive?.status === 'archived' && adminRowAfterArchive?.board_count === 3,
+  JSON.stringify(adminRowAfterArchive));
+
+// A member of the SAME club who is not an admin cannot retire content anybody else released.
+const memberArchive = await ask('POST', `/clubs/collections/${archiveId}/archive`, { token: 'tok-member10' });
+check('24j. an ordinary member of the owning club cannot archive (membership is not administration)',
+  memberArchive.status === 403 && memberArchive.body.error === 'not_a_club_admin'
+  && archivedRow?.publication_status === 'archived',
+  `${memberArchive.status} ${memberArchive.text.slice(0, 140)}`);
+
+// The cross-club probe: an admin of club 10 reaching a club 11 collection by guessing its id.
+const crossArchive = await ask('POST', '/clubs/collections/c-other/archive', { token: 'tok-admin10' });
+const crossRow = tables.club_board_collections.find((row) => String(row.id) === 'c-other');
+check('24k. an admin of one club cannot archive another club\u2019s collection, and nothing changed',
+  crossArchive.status === 403 && crossArchive.body.error === 'not_a_club_admin'
+  && crossRow?.publication_status === 'published',
+  `${crossArchive.status} ${JSON.stringify(crossRow)}`);
+
+// Every non-approved state reaches the archive route the same way a user with no club does, and the
+// no-club baseline is measured rather than assumed (the same method as 2Qa/2Qb).
+const archiveProbe = async (token) => (await ask('POST', '/clubs/collections/c-pub/archive', { token })).status;
+const archiveBaseline = await archiveProbe('tok-noclub');
+const archiveStates = {};
+for (const [label, token] of Object.entries(NON_APPROVED)) archiveStates[label] = await archiveProbe(token);
+check('24l. pending, rejected, removed, inactive and a pending admin elect cannot archive anything',
+  Object.values(archiveStates).every((status) => status === archiveBaseline) && archiveBaseline === 403,
+  `baseline=${archiveBaseline} ${JSON.stringify(archiveStates)}`);
+const anonymousArchive = await ask('POST', '/clubs/collections/c-pub/archive');
+check('24m. an unauthenticated archive is refused with 401 before any status is read',
+  anonymousArchive.status === 401, `${anonymousArchive.status} ${anonymousArchive.text.slice(0, 120)}`);
+const forgedArchive = await ask('POST', '/clubs/collections/c-pub/archive', {
+  token: 'tok-admin10', body: { status: 'published', user_id: '1' }
+});
+check('24n. an identity or status field on an archive is refused, not obeyed',
+  forgedArchive.status === 400 && forgedArchive.body.error === 'client_identity_refused'
+  && tables.club_board_collections.find((row) => String(row.id) === 'c-pub')?.publication_status === 'published',
+  `${forgedArchive.status} ${forgedArchive.text.slice(0, 140)}`);
+
+// Restore lands on DRAFT, never straight back on published: bringing content out again is a publish
+// decision, and a publish decision is where the verified read-back lives.
+const restored = await ask('POST', `/clubs/collections/${archiveId}/restore`, { token: 'tok-admin10' });
+const restoredRow = tables.club_board_collections.find((row) => String(row.id) === String(archiveId));
+const memberAfterRestore = await ask('GET', `/clubs/collections/${archiveId}/boards`, { token: 'tok-member10' });
+check('24o. restore returns the set to draft, and a member is still refused \u2014 with the draft reason',
+  restored.status === 200 && restoredRow?.publication_status === 'draft'
+  && memberAfterRestore.status === 403 && memberAfterRestore.body.error === 'collection_not_published',
+  `${restored.status}/${memberAfterRestore.status} ${JSON.stringify(restoredRow)}`);
+
+// THE PROOF IS BOUND TO THE TRANSITION. After an archive, the earlier publish proof must not survive
+// as a licence to publish a set that was edited while it was out of reach. Corrupting a stored board
+// is how that is measured: a publish that skips its read-back would answer 200 here.
+const corruptRow = tables.club_collection_boards.find((row) => String(row.collection_id) === String(archiveId));
+const intactHandsJson = corruptRow.hands_json;
+corruptRow.hands_json = JSON.stringify({ North: ['AS'], East: [], South: [], West: [] });
+const republishUnverified = await ask('POST', `/clubs/collections/${archiveId}/publish`, { token: 'tok-admin10' });
+check('24p. after an archive the publish proof is dropped: a corrupted stored board is refused',
+  republishUnverified.status === 422 && republishUnverified.body.error === 'publish_refused_unverified',
+  `${republishUnverified.status} ${republishUnverified.text.slice(0, 160)}`);
+corruptRow.hands_json = intactHandsJson;
+const republished = await ask('POST', `/clubs/collections/${archiveId}/publish`, { token: 'tok-admin10' });
+check('24q. positive control: with the board repaired the same publish succeeds, so 24p measured the knob',
+  republished.status === 200 && republished.body?.data?.status === 'published',
+  `${republished.status} ${republished.text.slice(0, 140)}`);
+await ask('POST', `/clubs/collections/${archiveId}/archive`, { token: 'tok-admin10' });
+const deletedAfterArchive = await ask('DELETE', `/clubs/collections/${archiveId}`, { token: 'tok-admin10' });
+check('24r. an archived collection is still deletable, so archive is a state and not a dead end',
+  deletedAfterArchive.status === 200 && deletedAfterArchive.body?.data?.boardsRemoved === 3,
+  `${deletedAfterArchive.status} ${deletedAfterArchive.text.slice(0, 150)}`);
+
+// THE COUNT IS READ, NOT MAINTAINED, and a read that could not be made is never reported as zero.
+const countedImport = await ask('POST', '/clubs/10/board-collections', {
+  token: 'tok-admin10', body: { name: 'Counted round', boards: [legalBoard(911), legalBoard(912)] }
+});
+const countedId = countedImport.body?.data?.id;
+await ask('POST', `/clubs/collections/${countedId}/publish`, { token: 'tok-admin10' });
+const countedList = await ask('GET', '/clubs/10/board-collections', { token: 'tok-admin10' });
+const countedRow = (countedList.body?.data ?? []).find((row) => row.id === String(countedId));
+check('24s. a draft and a published set both carry the count of the boards that exist',
+  countedList.status === 200 && countedRow?.board_count === 2,
+  JSON.stringify(countedRow));
+
+clubReadRefusal = {
+  table: 'club_collection_boards',
+  fragment: new RegExp(`(^|&)collection_id=${countedId}(&|$)`),
+  status: 500,
+  body: { status: 'failed', error: 'Unknown column in where clause' }
+};
+const refusedCountList = await ask('GET', '/clubs/10/board-collections', { token: 'tok-admin10' });
+const refusedCountRow = (refusedCountList.body?.data ?? []).find((row) => row.id === String(countedId));
+clubReadRefusal = null;
+const controlCountList = await ask('GET', '/clubs/10/board-collections', { token: 'tok-admin10' });
+const controlCountRow = (controlCountList.body?.data ?? []).find((row) => row.id === String(countedId));
+check('24t. a board read the backend REFUSES yields board_count null, never a 0 that reads as empty',
+  refusedCountList.status === 200 && refusedCountRow && refusedCountRow.board_count === null,
+  `${refusedCountList.status} ${JSON.stringify(refusedCountRow)}`);
+check('24u. positive control: with the refusal removed the same list counts the boards again',
+  controlCountRow?.board_count === 2, JSON.stringify(controlCountRow));
+
+// A collection that genuinely has no boards is the only case allowed to report 0, and the two cases
+// above are what makes that number mean something.
+const emptyImport = await ask('POST', '/clubs/10/board-collections', { token: 'tok-admin10', body: { name: 'Empty round', boards: [] } });
+check('24v. an import with no boards is refused before a row exists, so 0 stays a real answer',
+  emptyImport.status === 400 && emptyImport.body.error === 'no_boards'
+  && !tables.club_board_collections.some((row) => String(row.title) === 'Empty round'),
+  `${emptyImport.status} ${emptyImport.text.slice(0, 140)}`);
+
+await ask('POST', `/clubs/collections/${countedId}/unpublish`, { token: 'tok-admin10' });
+
+// THE ROW RE-CHECK IS THE SECOND GUARD, AND IT IS MEASURED AS ONE. With the backend ignoring the
+// publication-status filter — a behaviour this relay has observed from the live proxy, which is why
+// every scope read re-tests the row — an archived collection must STILL be absent from the member
+// list. Without this arm the query filter alone would make the exclusion look proven.
+await ask('POST', `/clubs/collections/${countedId}/archive`, { token: 'tok-admin10' });
+ignoreCollectionStatusFilter = true;
+const blindMemberList = await ask('GET', '/me/club/board-collections', { token: 'tok-member10' });
+const blindAdminList = await ask('GET', '/clubs/10/board-collections', { token: 'tok-admin10' });
+ignoreCollectionStatusFilter = false;
+const filteredMemberList = await ask('GET', '/me/club/board-collections', { token: 'tok-member10' });
+check('24w. a backend that ignores the status filter still cannot hand an archived set to a member',
+  blindMemberList.status === 200
+  && (blindMemberList.body?.data ?? []).length > 0
+  && !(blindMemberList.body?.data ?? []).some((row) => row.status !== 'published')
+  && !(blindMemberList.body?.data ?? []).some((row) => row.id === String(countedId))
+  // and the same widened read must not cost the admin their own archived row: retirement is reviewable
+  && (blindAdminList.body?.data ?? []).some((row) => row.id === String(countedId) && row.status === 'archived'),
+  `member=${JSON.stringify((blindMemberList.body?.data ?? []).map((row) => [row.id, row.status]))}`);
+check('24x. positive control: with the filter honoured the member list is the same list, so 24w measured the knob',
+  JSON.stringify((filteredMemberList.body?.data ?? []).map((row) => row.id))
+  === JSON.stringify((blindMemberList.body?.data ?? []).map((row) => row.id)),
+  `${JSON.stringify((blindMemberList.body?.data ?? []).map((r) => r.id))} vs ${JSON.stringify((filteredMemberList.body?.data ?? []).map((r) => r.id))}`);
 
 // ── 16. the one-time super-admin bootstrap ───────────────────────────────────
 // The bootstrap is the only code path in NodeSend that WRITES system_admins, i.e. the only place a

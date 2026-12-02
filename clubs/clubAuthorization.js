@@ -6,8 +6,16 @@
  * THE FOUR RULES, and where each is enforced:
  *   R1 Super Admin creates clubs and assigns Club Admins.
  *   R2 A user selects one club, or none — a selection is a REQUEST until it is approved.
- *   R3 A Club Admin imports and publishes collections of THEIR OWN club.
+ *   R3 A Club Admin imports, publishes and retires collections of THEIR OWN club.
  *   R4 A Club Member reaches published boards of their CURRENT club only.
+ *
+ * R3 covers the whole lifecycle an operator runs — create, import, rename, publish, unpublish,
+ * ARCHIVE, restore, delete. Every one of those transitions is decided by the same two facts: the
+ * caller's approved `club_admin` role, and the OWNING club read from the collection row rather than
+ * supplied by the request. So an archive cannot be aimed at another club's set by guessing an id
+ * (arm 24k), and an ordinary member of the owning club still cannot retire content (24j). R4 is what
+ * makes retirement take effect with no cache anywhere: member reach is decided by the stored status
+ * on every read, including by a member who kept the collection id from before it was withdrawn.
  *
  * WHO COUNTS AS A CLUB MEMBER. Only `club_memberships.status = 'approved'` for an ACTIVE club. A
  * user with no club selected, a pending request, a rejected request, a removed membership or an
@@ -63,7 +71,10 @@ const {
   validateBoardSubmission, validateBoardRecord, isBoardNumber,
   MAX_BOARDS_PER_COLLECTION, MAX_BOARD_NUMBER_CHARS, SEATS
 } = require('./clubBoardValidator.js');
-const { MEMBERSHIP_STATUSES, APPROVED_MEMBERSHIP_STATUS, isEffectiveMembership } = require('./clubSchema.js');
+const {
+  MEMBERSHIP_STATUSES, APPROVED_MEMBERSHIP_STATUS, isEffectiveMembership,
+  COLLECTION_STATUSES, ARCHIVED_COLLECTION_STATUS
+} = require('./clubSchema.js');
 
 const ID = /^[A-Za-z0-9_-]{1,32}$/;
 const MEMBERSHIP_ROLES = new Set(['member', 'club_admin']);
@@ -152,6 +163,11 @@ const CLUB_ROUTES = Object.freeze([
   { op: 'renameCollection', method: 'PATCH', path: '/clubs/collections/:collectionId' },
   { op: 'setCollectionStatus', method: 'POST', path: '/clubs/collections/:collectionId/publish' },
   { op: 'setCollectionStatus', method: 'POST', path: '/clubs/collections/:collectionId/unpublish' },
+  // Retirement and its reverse. `archive` is the safe way to take published content out of reach
+  // without deleting the boards; `restore` brings the set back as a DRAFT so re-publishing still
+  // has to pass the verified read-back. Both are the same authority decision as publish.
+  { op: 'setCollectionStatus', method: 'POST', path: '/clubs/collections/:collectionId/archive' },
+  { op: 'setCollectionStatus', method: 'POST', path: '/clubs/collections/:collectionId/restore' },
   { op: 'deleteCollection', method: 'DELETE', path: '/clubs/collections/:collectionId' },
   { op: 'myClub', method: 'GET', path: '/me/club' },
   { op: 'setMyClub', method: 'POST', path: '/me/club' },
@@ -204,6 +220,23 @@ function validateRequestShape(op, { query = {}, body = {} } = {}) {
 // to branch cannot fall through into `input.value` on a rejected request.
 function badRequest(detail) {
   return { ok: false, status: 400, body: { error: 'bad_request', detail } };
+}
+
+/**
+ * The one answer both member routes give for a RETIRED collection, so "withdrawn" cannot be served
+ * as "not published yet" by one route and "withdrawn" by the other. It is a refusal, and it is 403:
+ * the content exists, the caller simply no longer has a claim on it. An archived set is not deleted
+ * — its rows stay put so an admin can still list, preview and restore it, and so the history a
+ * player already played is not destroyed by a publish/unpublish decision.
+ */
+function archivedRefusal() {
+  return {
+    status: 403,
+    body: {
+      error: 'collection_archived',
+      detail: 'This collection has been withdrawn by the club and is no longer available to play.'
+    }
+  };
 }
 
 /**
@@ -334,6 +367,11 @@ function authorizeClubOperation({
       if (!membershipClub) return { status: 403, body: { error: 'not_a_club_member', detail: 'No club is attached to this session.' } };
       if (!isMemberOf(ownerClubId)) return { status: 403, body: { error: 'other_club_board', detail: 'These boards belong to a different club.' } };
       if (!clubActive(ownerClubId)) return { status: 403, body: { error: 'club_inactive', detail: 'Your club is not active.' } };
+      // A retired set gets its own refusal name, and it is a REFUSAL either way. `archived` is
+      // reported separately from `collection_not_published` because they are different facts for a
+      // player — "this was withdrawn" versus "this has not come out yet" — and both are answered
+      // from the STORE's status, never from a client's claim.
+      if (collectionStatus === ARCHIVED_COLLECTION_STATUS) return archivedRefusal();
       if (collectionStatus !== 'published') return { status: 403, body: { error: 'collection_not_published', detail: 'This collection is not published yet.' } };
       return { allow: true, scope: { clubId: String(ownerClubId) } };
     }
@@ -348,6 +386,11 @@ function authorizeClubOperation({
       if (!membershipClub) return { status: 403, body: { error: 'not_a_club_member', detail: 'No club is attached to this session.' } };
       if (!isMemberOf(ownerClubId)) return { status: 403, body: { error: 'other_club_board', detail: 'These boards belong to a different club.' } };
       if (!clubActive(ownerClubId)) return { status: 403, body: { error: 'club_inactive', detail: 'Your club is not active.' } };
+      // A withdrawn collection cannot be put into play either, and not even by its own admin: the
+      // draft-preview exemption above is a READ of a deal nobody has released, and starting a board
+      // is how a deal reaches the engine. Archiving therefore revokes play on the same request that
+      // sees it, with no cache in between.
+      if (collectionStatus === ARCHIVED_COLLECTION_STATUS) return archivedRefusal();
       if (collectionStatus !== 'published') return { status: 403, body: { error: 'collection_not_published', detail: 'This collection is not published yet.' } };
       return { allow: true, scope: { clubId: String(ownerClubId) } };
     }
@@ -468,6 +511,10 @@ const STORE_ERROR_STATUS = {
   import_incomplete: 422, import_unverified: 422, publish_refused_unverified: 422,
   invalid_board_record: 422,
   club_scope_mismatch: 403, not_a_club_admin: 403, super_admin_required: 403,
+  // A status outside the collection lifecycle never reaches storage as a write, and it is not
+  // reported as a server fault either: the caller asked for something the vocabulary has no word
+  // for. Naming it 400 keeps it distinguishable from a refusal about a real collection.
+  invalid_collection_status: 400,
   collection_not_found: 404, board_not_found: 404, not_found: 404, bad_request: 400, write_unverified: 502,
   // A club list read that came back as something other than a row set. 503, because "the storage
   // could not be read" is the only honest answer: as a 200 with `data: []` it is indistinguishable
@@ -896,6 +943,31 @@ function createClubRouter({ store = null, authenticate, limits = {} } = {}) {
   };
   router.post('/clubs/collections/:collectionId/publish', collectionStatusRoute('published'));
   router.post('/clubs/collections/:collectionId/unpublish', collectionStatusRoute('draft'));
+  /* ARCHIVE and RESTORE, the safe retirement pair.
+   *
+   * Archive is a STATE on the same `publication_status` column that already carries draft/published
+   * (clubSchema COLLECTION_STATUSES), so it needs no new table, column or index — the gap that does
+   * need one is the board UNIQUE, recorded in docs/CLUB-MIGRATION-PROPOSAL.md.
+   *
+   * Why archive is not just another word for unpublish, and why both routes stay:
+   *   · UNPUBLISH returns a set to 'draft' — work in progress, still on the member-invisible side
+   *     of the same lifecycle an import produced, and the state a re-edit expects to land in;
+   *   · ARCHIVE retires finished content. The collection row and its board rows are NOT touched, so
+   *     nothing a member has already played loses its board, and the set stays listable and
+   *     previewable by that club's admins, who are the only ones the route authorises;
+   *   · both deny members, and the denial is decided by the STORE's status on every member read —
+   *     `listPublishedCollections` filters on 'published' and the two member routes refuse
+   *     'archived' by name, so an archive cannot be talked past by a client that keeps the id.
+   *   · RESTORE deliberately lands on 'draft', not back on 'published'. Bringing retired content
+   *     back out is a publish decision with the publish proof attached (the store dropped its
+   *     verified mark when the set was archived, so the intervening edits are re-read), and a
+   *     route that restored straight to published would be a way to publish without verifying.
+   *
+   * Deletion remains the separate, destructive route below: an operator who wants content gone
+   * asks for that, and one who wants it put away does not lose the boards by guessing.
+   */
+  router.post('/clubs/collections/:collectionId/archive', collectionStatusRoute('archived'));
+  router.post('/clubs/collections/:collectionId/restore', collectionStatusRoute('draft'));
 
   router.delete('/clubs/collections/:collectionId', (req, res) => {
     if (!isId(req.params.collectionId)) return void res.status(400).json({ error: 'bad_request', detail: 'collectionId is invalid.' });

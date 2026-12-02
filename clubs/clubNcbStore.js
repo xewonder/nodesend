@@ -35,7 +35,8 @@
 
 const { validateBoardRecord } = require('./clubBoardValidator.js');
 const {
-  MEMBERSHIP_STATUSES, APPROVED_MEMBERSHIP_STATUS, isEffectiveMembership, CLUB_ACTIVE
+  MEMBERSHIP_STATUSES, APPROVED_MEMBERSHIP_STATUS, isEffectiveMembership, CLUB_ACTIVE,
+  COLLECTION_STATUSES, PUBLISHED_COLLECTION_STATUS, isCollectionStatus
 } = require('./clubSchema.js');
 
 const READ = (table, query) => ({ group: 'data', path: `read/${table}${query ? `?${query}` : ''}`, method: 'GET' });
@@ -693,22 +694,64 @@ function createClubNcbStore({ client, schema }) {
     };
   }
 
+  /*
+   * HOW MANY BOARDS A COLLECTION ACTUALLY HOLDS, and the ceiling on claiming to know.
+   *
+   * The count is READ, never carried: `club_board_collections` has no board-count column, and an
+   * integer maintained by the writer would be a second answer to a question the board rows already
+   * answer — the same disagreement the import read-back exists to catch. So this is one bounded
+   * read per collection, filtered by collection id and RE-CHECKED on the row, exactly like
+   * `listBoards`.
+   *
+   * `null` means "this relay cannot say", and it is returned rather than a number whenever:
+   *   · the board read was refused or came back as something that is not a row set — a refusal
+   *     reported as `0` would tell an admin their collection is empty, which is the false-fact
+   *     shape this whole store was rebuilt to refuse (§19e, §20k, §21h);
+   *   * the read filled the row window — `rowLimit` rows is a FLOOR, not a total, and a collection
+   *     of exactly `rowLimit` boards is indistinguishable from a longer one from here;
+   *   · the list is longer than MAX_COUNTED_COLLECTIONS, because counting is enrichment and may not
+   *     turn one admin read into an unbounded fan-out of vendor calls.
+   * `0` therefore means only what it should: the collection has no board rows.
+   */
+  const MAX_COUNTED_COLLECTIONS = 50;
+
+  async function countBoards({ collectionId }) {
+    const rows = await find(T.boards, `${C.boards.collectionId}=${encodeURIComponent(collectionId)}&limit=${schema.rowLimit}`);
+    if (!Array.isArray(rows)) return null;
+    const owned = rows.filter((row) => eq(row[C.boards.collectionId]) === eq(collectionId));
+    if (rows.length >= schema.rowLimit) return null;
+    return owned.length;
+  }
+
+  async function withBoardCounts(rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    const out = [];
+    for (const [index, row] of list.entries()) {
+      const count = index < MAX_COUNTED_COLLECTIONS ? await countBoards({ collectionId: row.id }) : null;
+      out.push({ ...row, board_count: count });
+    }
+    return out;
+  }
+
   async function listCollections({ clubId }) {
     const found = await rowsOrRefusal(T.collections, `${C.collections.clubId}=${encodeURIComponent(clubId)}&limit=${schema.rowLimit}`);
     if (found.refusal) return { error: found.refusal, detail: found.detail };
-    return found.rows.map(shapeCollection);
+    return withBoardCounts(found.rows.map(shapeCollection));
   }
 
   // Scope is re-asserted on the row itself, not trusted to the query filter: this is the read that
   // decides whether a member may see a board, so a filter the backend ignored must not become a
-  // cross-club read.
+  // cross-club read. An ARCHIVED collection is excluded here too — reach is decided by the server's
+  // filter AND by the row check below, so retiring content does not depend on the vendor honouring
+  // the query.
   async function listPublishedCollections({ clubId }) {
     const found = await rowsOrRefusal(T.collections,
-      `${C.collections.clubId}=${encodeURIComponent(clubId)}&${C.collections.status}=published&limit=${schema.rowLimit}`);
+      `${C.collections.clubId}=${encodeURIComponent(clubId)}&${C.collections.status}=${PUBLISHED_COLLECTION_STATUS}&limit=${schema.rowLimit}`);
     if (found.refusal) return { error: found.refusal, detail: found.detail };
-    return found.rows
-      .filter((row) => eq(row[C.collections.clubId]) === eq(clubId) && eq(row[C.collections.status]) === 'published')
-      .map((row) => ({ id: eq(row[C.collections.id]), name: eq(row[C.collections.name]), status: 'published' }));
+    const published = found.rows
+      .filter((row) => eq(row[C.collections.clubId]) === eq(clubId) && eq(row[C.collections.status]) === PUBLISHED_COLLECTION_STATUS)
+      .map((row) => ({ id: eq(row[C.collections.id]), name: eq(row[C.collections.name]), status: PUBLISHED_COLLECTION_STATUS }));
+    return withBoardCounts(published);
   }
 
   async function renameCollection({ collectionId, name }) {
@@ -835,48 +878,66 @@ function createClubNcbStore({ client, schema }) {
    * Publish is refused unless the board set is VERIFIED complete and internally sound. A
    * collection this process did not import is read back and checked first, so a half-written or
    * corrupted set cannot be flipped visible to members by a call.
+   *
+   * THE PROOF IS BOUND TO THE TRANSITION, NOT TO THE CALLER. `verified` is the record that THIS
+   * process has seen this exact board set; leaving it standing after the set stops being published
+   * would let a later publish skip the read-back it exists to perform. So every non-publishing
+   * transition drops it — 'draft' (the set may be edited while unpublished) and 'archived' alike.
+   * An archive→publish round trip therefore re-verifies from storage, which is the whole point of
+   * retiring content and bringing it back later.
+   *
+   * The status is validated against the lifecycle in clubSchema rather than passed through: an
+   * unrecognised value written verbatim into `publication_status` is read back by the next list as
+   * a collection that is neither draft, published nor archived, and every rule that compares
+   * against 'published' then quietly answers "not this one".
    */
   async function setCollectionStatus({ collectionId, status, clubId }) {
-    if (status === 'published') {
-      const scope = await collectionScope(collectionId);
-      if (!scope) return { error: 'collection_not_found', detail: 'the collection has no row' };
-      // Ownership comes from the row, always. This is the check that makes a guessed collection id
-      // useless to a caller who is an admin of a different club.
-      if (eq(scope.clubId) !== eq(clubId)) return { error: 'club_scope_mismatch' };
+    if (!isCollectionStatus(status)) {
+      return { error: 'invalid_collection_status', detail: `'${status}' is not one of ${COLLECTION_STATUSES.join(', ')}` };
+    }
+    // Ownership is re-checked on the row for EVERY transition, not only for publish. The router
+    // already refuses a cross-club caller, so this is the second of the two, and it is the one that
+    // still holds if a future caller reaches the store directly. Archiving somebody else's
+    // collection is as much a write as publishing it.
+    const before = await collectionScope(collectionId);
+    if (!before) return { error: 'collection_not_found', detail: 'the collection has no row' };
+    if (eq(before.clubId) !== eq(clubId)) return { error: 'club_scope_mismatch' };
 
-      if (!verified.has(collectionId)) {
-        const stored = await listBoards({ collectionId });
-        if (!Array.isArray(stored) || stored.length === 0) {
-          return { error: 'publish_refused_unverified', detail: 'no board row could be read back for this collection' };
+    if (status === PUBLISHED_COLLECTION_STATUS && !verified.has(collectionId)) {
+      const stored = await listBoards({ collectionId });
+      if (!Array.isArray(stored) || stored.length === 0) {
+        return { error: 'publish_refused_unverified', detail: 'no board row could be read back for this collection' };
+      }
+      const numbers = new Set();
+      for (const board of stored) {
+        const checked = validateBoardRecord(board);
+        if (!checked.ok) {
+          return { error: 'publish_refused_unverified', detail: `board ${board.board_number}: ${checked.detail}` };
         }
-        const numbers = new Set();
-        for (const board of stored) {
-          const checked = validateBoardRecord(board);
-          if (!checked.ok) {
-            return { error: 'publish_refused_unverified', detail: `board ${board.board_number}: ${checked.detail}` };
-          }
-          if (numbers.has(board.board_number)) {
-            return { error: 'publish_refused_unverified', detail: `board number "${board.board_number}" appears twice` };
-          }
-          numbers.add(board.board_number);
+        if (numbers.has(board.board_number)) {
+          return { error: 'publish_refused_unverified', detail: `board number "${board.board_number}" appears twice` };
         }
+        numbers.add(board.board_number);
       }
     }
 
     const result = await run(UPDATE(T.collections, collectionId, { [C.collections.status]: status }));
     if (!result.ok) return { error: result.reason, detail: result.detail };
     const after = await collectionScope(collectionId);
-    if (status === 'published' && eq(after?.status) !== 'published') {
-      return { error: 'write_unverified', detail: 'the collection did not read back as published' };
+    // The write is believed only after it reads back, for EVERY transition. A status this store
+    // cannot confirm is reported as unverified rather than returned as the one that was asked for,
+    // so no screen can show a collection as retired while it is still serving members.
+    if (eq(after?.status) !== status) {
+      return { error: 'write_unverified', detail: `the collection did not read back as '${status}' (read '${eq(after?.status) || 'nothing'}')` };
     }
-    if (status === 'draft') {
-      // Un-publishing invalidates the proof: the set may be edited while draft, so a later publish
-      // has to re-read it rather than trust this earlier one.
-      verified.delete(collectionId);
-    } else {
+    if (status === PUBLISHED_COLLECTION_STATUS) {
       verified.add(collectionId);
+    } else {
+      // Un-publishing AND archiving invalidate the proof: the set may be edited while it is out of
+      // reach, so a later publish has to re-read it rather than trust a check made before.
+      verified.delete(collectionId);
     }
-    return { id: collectionId, status: eq(after?.status) };
+    return { id: collectionId, status: eq(after.status) };
   }
 
   async function deleteCollection({ collectionId, clubId }) {
