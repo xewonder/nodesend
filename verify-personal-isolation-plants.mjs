@@ -147,7 +147,6 @@ for (const file of [...new Set(PLANTS.map((p) => p.file))]) {
   try { execFileSync('git', ['diff', '--quiet', '--', file], { cwd: ROOT }); }
   catch { uncommitted.push(file); }
 }
-void dirty;
 say(`PRECONDITION  git diff --quiet for every plant target: ${uncommitted.length === 0 ? 'ALL COMMITTED' : `UNCOMMITTED=[${uncommitted.join(', ')}]`}`);
 if (uncommitted.length) {
   console.log(`\nPLANT-RESULTS: REFUSED — ${uncommitted.length} plant target(s) differ from HEAD (${uncommitted.join(', ')}). A baseline measured against a half-written file cannot certify any plant, so nothing was mutated. Commit or restore, then re-run.`);
