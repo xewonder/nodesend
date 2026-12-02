@@ -378,6 +378,30 @@ check('P0b [CTRL] sessions resolve to two DIFFERENT accounts over real HTTP',
 check('P0d [CTRL] the decrypt ring matches the environment this variant booted with',
   bridge.credentialKeyRing().length === (keyState.previous ? 2 : 1),
   `ring=${bridge.credentialKeyRing().length} key(s), previous slot ${keyState.previous ? 'filled' : 'empty'}`);
+/* P0f — the artifact self-identifies against the COMMITTED tree, not against whatever happened to be on
+   disk. A battery log stamped with a HEAD only certifies that tree if the bytes that actually ran ARE
+   that tree's bytes; otherwise a working-copy edit yields a green log attributed to a commit that does
+   not contain the code measured. So ask git, per path, whether the worktree differs from HEAD.
+   NOT `git hash-object <file>` vs `git rev-parse HEAD:<path>`: on a checkout with line-ending
+   normalisation those two never match even when the file is pristine (raw CRLF bytes against the
+   normalized blob), which would make this arm false-red and the battery meaningless. `git diff
+   --quiet HEAD -- <path>` is git's own filter-aware comparison, and the blob ids are printed as
+   information rather than as the predicate. */
+const committedState = (absPath, relPath) => {
+  let differs = null;
+  try { execFileSync('git', ['diff', '--quiet', 'HEAD', '--', relPath], { cwd: ROOT }); differs = false; }
+  catch (e) { differs = (e.status === 1); if (e.status !== 1 && e.status !== 0) return { error: `git diff failed status=${e.status}` }; }
+  const ids = {};
+  try { ids.disk = execFileSync('git', ['hash-object', absPath], { cwd: ROOT, encoding: 'utf8' }).trim(); } catch { ids.disk = 'ERR'; }
+  try { ids.head = execFileSync('git', ['rev-parse', `HEAD:${relPath}`], { cwd: ROOT, encoding: 'utf8' }).trim(); } catch { ids.head = 'ERR'; }
+  return { differs, ids };
+};
+const gateState = committedState(fileURLToPath(import.meta.url), 'verify-personal-credential-isolation.mjs');
+const bridgeState = committedState(BRIDGE, 'bridge.js');
+const headNow = (() => { try { return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim(); } catch { return 'unknown'; } })();
+check('P0f [CTRL] the bytes that ran match HEAD for both the product file and this gate (no working-copy drift)',
+  gateState.differs === false && bridgeState.differs === false,
+  `head=${headNow} gate-differs-from-HEAD=${gateState.differs} [disk ${String(gateState.ids?.disk).slice(0, 12)} / blob ${String(gateState.ids?.head).slice(0, 12)}] bridge.js-differs=${bridgeState.differs} [disk ${String(bridgeState.ids?.disk).slice(0, 12)} / blob ${String(bridgeState.ids?.head).slice(0, 12)}] ${gateState.error ?? bridgeState.error ?? ''}`);
 /* P0e — the plant-presence control. A mutant that silently fails to apply turns every "PLANT SURVIVED"
    into a false accusation against the arm, and turns a real escape into a green line nobody questions.
    So each planted variant must show its own marker in the bytes that were compiled, and the un-planted
