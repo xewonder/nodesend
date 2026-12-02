@@ -134,6 +134,19 @@ const NODESEND_QUOTA_URL = String(process.env.NODESEND_QUOTA_URL || "").trim();
 const NODESEND_QUOTA_BEARER_TOKEN = process.env.NODESEND_QUOTA_BEARER_TOKEN || "";
 const PRIVATE_KEY_B64 = String(process.env.NODESEND_PRIVATE_KEY_B64 || "").trim();
 const PRIVATE_KEY_PEM_RAW = String(process.env.NODESEND_PRIVATE_KEY_PEM || "").trim();
+/* KEY RING — the second half of a rotation, and the reason a rotation is reversible.
+   A stored credential is RSA-OAEP ciphertext under whatever relay key was current when it was written,
+   and the column carries no version marker. With only the current key loadable, rotating is DESTRUCTIVE
+   rather than hardening: every old ciphertext fails to decrypt, the legacy-plaintext classifier cannot
+   tell an old ciphertext from a plaintext key, and the repair path then re-encrypts the ciphertext as
+   though it were the key itself. The row is overwritten, the original plaintext is unrecoverable, and
+   the value that finally reaches the provider is the old base64 blob dressed up as a key. Reproduced
+   offline in `verify-personal-credential-isolation.mjs` (arms CR-1..CR-4), not asserted.
+   So a deployment rotates by MOVING the outgoing key into the previous slot rather than deleting it:
+   `NODESEND_PREVIOUS_PRIVATE_KEY_*` keeps the old half readable through the window, and rollback is the
+   reverse edit. No stored format changes, so every row written to date reads unchanged. */
+const PRIVATE_KEY_PREV_B64 = String(process.env.NODESEND_PREVIOUS_PRIVATE_KEY_B64 || "").trim();
+const PRIVATE_KEY_PREV_PEM_RAW = String(process.env.NODESEND_PREVIOUS_PRIVATE_KEY_PEM || "").trim();
 
 // BridgeMind session authority. AI endpoints are authenticated by the caller's
 // BridgeMind Bearer session, validated here against NCB — never by a shared
@@ -415,12 +428,61 @@ function isEncryptionConfigured() {
   catch { return false; }
 }
 
+function keyFromPemSource(b64, rawPem) {
+  let pem = "";
+  if (b64) {
+    pem = Buffer.from(b64, "base64").toString("utf8");
+    if (!pem.includes("-----BEGIN") || !pem.includes("PRIVATE KEY-----")) return null;
+  } else if (rawPem) {
+    pem = rawPem.replace(/\\n/g, "\n");
+  } else return null;
+  try { return crypto.createPrivateKey({ key: pem, format: "pem" }); }
+  catch { return null; }
+}
+
+// How many bytes this key's ciphertext occupies. Measured by encrypting once rather than read out of
+// the key, because the number that matters is exactly the length a real ciphertext of this key has.
+function rsaCipherBytes(publicKey) {
+  try {
+    return crypto.publicEncrypt({
+      key: publicKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256"
+    }, Buffer.from("x", "utf8")).length;
+  } catch { return 0; }
+}
+
+/* Every relay key that may still be holding a stored credential, current first.
+   One entry when nothing is configured for the previous slot — which is every deployment today — so
+   adding the ring changes no existing behaviour. The same key material in both slots collapses to one
+   entry rather than being tried twice. */
+function credentialKeyRing() {
+  const ring = [];
+  const add = (b64, rawPem) => {
+    const key = keyFromPemSource(b64, rawPem);
+    if (!key) return;
+    let publicKey = null;
+    try { publicKey = crypto.createPublicKey(key); } catch { return; }
+    const spki = publicKey.export({ type: "spki", format: "pem" });
+    if (ring.some((entry) => entry.spki === spki)) return;
+    ring.push({ key, publicKey, spki, cipherBytes: rsaCipherBytes(publicKey) });
+  };
+  add(PRIVATE_KEY_B64, PRIVATE_KEY_PEM_RAW);
+  add(PRIVATE_KEY_PREV_B64, PRIVATE_KEY_PREV_PEM_RAW);
+  return ring;
+}
+
+// The error CODE contract and the ciphertext-shape test live beside `decryptProviderApiKey`, which is
+// the only place that can tell the two failure kinds apart.
+
 /* RSA-OAEP/SHA-256 encryption with this relay's OWN public key — the exact inverse of
    `decryptProviderApiKey`, and deliberately the same scheme rather than a second one. Adding an
    AES key here would create two formats in one column and a reader could not tell which row used
    which; the existing keypair is the only secret material this relay already holds for this
    purpose. The public key is derived from the private key rather than configured separately, so a
-   rotation cannot leave the encryptor pointing at the old half. */
+   rotation cannot leave the encryptor pointing at the old half.
+   The OUTPUT FORMAT IS DELIBERATELY UNCHANGED — bare base64, no version marker. Rows already stored
+   stay byte-identical, every harness that re-derives the value with its own crypto keeps working, and
+   rotation is carried by the decrypt ring instead of by a new encoding. A second format in this column
+   would be a second bug class: a reader could not tell which rows used which. */
 function encryptProviderApiKeyLocal(plaintextKey) {
   const value = String(plaintextKey ?? "");
   if (!value) throw new Error("provider API key is empty");
@@ -437,7 +499,9 @@ function encryptProviderApiKeyLocal(plaintextKey) {
    `decryptProviderApiKey` already rejects a non-conforming string on that basis, and then a real
    decrypt attempt decides: a legacy plaintext key is arbitrary text that will not happen to be
    valid base64 AND decryptable. Only a successful decrypt counts as ciphertext — guessing from
-   length or character class is how a key that happens to look like base64 gets misclassified. */
+   length or character class is how a key that happens to look like base64 gets misclassified.
+   The boolean stays "I can read this". It is NOT the migration decision; see
+   `classifyStoredCredential`, which is the one that must not call an unreadable ciphertext plaintext. */
 function storedValueIsCiphertext(value) {
   const encoded = String(value ?? "").trim();
   if (!encoded) return false;
@@ -446,6 +510,40 @@ function storedValueIsCiphertext(value) {
   } catch {
     return false;
   }
+}
+
+/* The three states a stored credential can be in, and the whole migration policy hangs on telling them
+   apart. `legacy-plaintext` is the only one the relay may rewrite:
+     · ciphertext                 — readable with a key in the ring. Normal path.
+     · unverifiable-ciphertext    — structurally RSA ciphertext (its length says so) that no key this
+       deployment holds can read, whether because a key was dropped or the value is corrupt. REFUSED,
+       never rewritten: overwriting it with a re-encryption of its own blob is unrecoverable data loss
+       and reports success while doing it, which is the failure mode a rotation introduced here.
+     · legacy-plaintext           — rows written before the credential routes existed. Repaired by the
+       owner's own resolve, which is the dual-read window this file is designed around. */
+function classifyStoredCredential(value) {
+  const encoded = String(value ?? "").trim();
+  if (!encoded) return "absent";
+  try {
+    return decryptProviderApiKey(encoded) ? "ciphertext" : "legacy-plaintext";
+  } catch (error) {
+    return error?.code === CRED_UNKNOWN_KEY ? "unverifiable-ciphertext" : "legacy-plaintext";
+  }
+}
+
+// The error CODE is the contract, and it is the only thing that distinguishes two failures which must
+// not be handled alike: "this value is not ciphertext" (the legacy row may be repaired) versus "this
+// value IS ciphertext and I cannot read it" (the row must be left alone). Message-only errors forced
+// the second case into the first branch, which is how a rotation destroyed credentials.
+const CRED_UNKNOWN_KEY = "unknown_key_version";
+// Byte lengths RSA ciphertext can occupy for any realistic modulus. The ring covers the keys this
+// deployment still holds; this set covers a key that was dropped, whose 256-byte output is otherwise
+// indistinguishable from a plaintext that happens to look like base64.
+const RSA_CIPHERTEXT_SIZES = new Set([128, 256, 384, 512, 688, 1024]);
+
+function isRsaCiphertextShaped(byteLength, ring) {
+  if (RSA_CIPHERTEXT_SIZES.has(byteLength)) return true;
+  return ring.some((entry) => entry.cipherBytes && entry.cipherBytes === byteLength);
 }
 
 function decryptProviderApiKey(encryptedApiKey) {
@@ -457,14 +555,37 @@ function decryptProviderApiKey(encryptedApiKey) {
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
     throw new Error("encryptedApiKey is not valid base64");
   }
-  let plaintext;
+  const raw = Buffer.from(encoded, "base64");
+  const attempt = (key) => {
+    try {
+      return crypto.privateDecrypt({
+        key, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256"
+      }, raw);
+    } catch { return null; }
+  };
+  // The configured key is tried FIRST, in exactly the form this function has always used: unchanged
+  // behaviour, unchanged cost, and unchanged auditability for any harness that pins the call shape, for
+  // every row this deployment has ever written. The ring is consulted only after that fails, so a
+  // deployment with no previous key configured never pays for rotation support it is not using.
+  let plaintext = null;
   try {
     plaintext = crypto.privateDecrypt({
       key: getNodeSendPrivateKey(),
       padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
       oaepHash: "sha256"
-    }, Buffer.from(encoded, "base64"));
-  } catch {
+    }, raw);
+  } catch { plaintext = null; }
+  if (plaintext === null) {
+    for (const entry of credentialKeyRing()) {
+      plaintext = attempt(entry.key);
+      if (plaintext !== null) break;
+    }
+  }
+  if (plaintext === null) {
+    if (isRsaCiphertextShaped(raw.length, credentialKeyRing())) {
+      throw Object.assign(new Error("Provider API key is ciphertext under an unavailable key version"),
+        { code: CRED_UNKNOWN_KEY });
+    }
     throw new Error("Provider API key decryption failed");
   }
   const apiKey = plaintext.toString("utf8").trim();
@@ -2386,11 +2507,17 @@ async function consumeInvitationHandler(req, res) {
 }
 
 // ── PER-USER AI CREDENTIALS — the one Stage 1 surface that can really tighten ─
-// `ai_provider_credentials_1770000000` holds each account's OWN provider key, as RSA-OAEP
-// ciphertext produced in the browser with this relay's public key
-// (`GET /crypto/public-key`). The plaintext key has never been stored here or in NCB, and
-// never will be. What this section changes is who is allowed to see the ciphertext and who
-// is allowed to write it:
+// `ai_provider_credentials_1770000000` holds each account's OWN provider key. WHAT IS ACTUALLY IN THE
+// COLUMN IS NOT UNIFORMLY CIPHERTEXT, and this file used to say otherwise. Two write histories coexist
+// in it: rows created through the browser routes carry RSA-OAEP ciphertext produced in the browser with
+// this relay's public key (`GET /crypto/public-key`), while rows written before those routes existed —
+// and any client that posted a key directly — hold the PROVIDER KEY IN PLAINTEXT in the same column.
+// The column name is not an encryption guarantee; `classifyStoredCredential` is what distinguishes the
+// three real states (ciphertext / unverifiable ciphertext / legacy plaintext), and the legacy rows are
+// repaired to ciphertext on their owner's next resolve. A stored value is never logged and never
+// returned, whichever state it is in.
+//
+// What this section changes is who is allowed to see a stored value and who is allowed to write one:
 //
 //   before — the browser read the table, received the ciphertext, passed it back on every
 //            /ai/chat call, and wrote rows itself;
@@ -2406,9 +2533,11 @@ async function consumeInvitationHandler(req, res) {
 //
 // Honest scope of the protection today: while the policy stays `shared_readwrite`, a session
 // that addresses NCB directly can still read or overwrite another account's row. These routes
-// stop BRIDGEMIND from doing that, and they stop the ciphertext from travelling through the
+// stop BRIDGEMIND from doing that, and they stop the stored value from travelling through the
 // client at all; they do not enforce it at the storage layer, and must not be described as
-// doing so.
+// doing so. Encryption AT REST is therefore not a property of this table — the relay holds the
+// only key and the vendor is the storage; what exists is ciphertext-by-convention plus a repair
+// path, and the vendor-side half is the proposal in docs/NCB-CHANGE-SET-PERSONAL-CREDENTIALS.md.
 const AI_CREDENTIALS_TABLE = String(
   process.env.AI_CREDENTIALS_TABLE || "ai_provider_credentials_1770000000"
 ).trim();
@@ -2588,7 +2717,11 @@ async function resolveStoredCredential(req, credentialId) {
   if (!userId || !id || /^\d+$/.test(id) === false) {
     throw Object.assign(new Error("A usable credential id is required"), { status: 400 });
   }
-  const read = await quotaRead(req, `/data/read/${AI_CREDENTIALS_TABLE}?${quotaFilter({ id })}`);
+  // Scoped by the SESSION's user id as well as the row id, so a foreign credential's ciphertext is
+  // never fetched into this process. The comparison against `row.user_id` below stays: it checks what
+  // actually arrived rather than trusting that the filter was honoured, and the two are different
+  // claims about a vendor that this relay does not control.
+  const read = await quotaRead(req, `/data/read/${AI_CREDENTIALS_TABLE}?${quotaFilter({ user_id: userId, id })}`);
   if (!read.ok) {
     throw Object.assign(new Error("AI credential is unavailable"), { status: 503 });
   }
@@ -2603,8 +2736,17 @@ async function resolveStoredCredential(req, credentialId) {
     throw Object.assign(new Error("AI provider API key is required"), { status: 400 });
   }
 
+  const shape = classifyStoredCredential(stored);
+  if (shape === "unverifiable-ciphertext") {
+    // Ciphertext sealed under a key this deployment no longer holds. REFUSE and leave the row alone.
+    // This is the fail-closed half of rotation-with-rollback: answering 503 is recoverable by putting
+    // the key back, whereas rewriting the blob as if it were plaintext is not recoverable at all —
+    // and the old code did exactly that, reporting a successful repair while destroying the credential.
+    safeEvent("credential_key_unavailable", { userId, credentialId: row.id });
+    throw Object.assign(new Error("AI credential is sealed under an unavailable key"), { status: 503 });
+  }
   let usable = stored;
-  if (!storedValueIsCiphertext(stored)) {
+  if (shape === "legacy-plaintext") {
     // Legacy plaintext. Encrypt with this relay's own public key and put the ciphertext back on
     // the SAME row. The plaintext never leaves this function, is never logged, and is never
     // returned to the caller.
@@ -2624,10 +2766,10 @@ async function resolveStoredCredential(req, credentialId) {
     // Read the row back before believing the repair: an acknowledged write that did not land
     // would otherwise leave the next request starting from plaintext again, and this call would
     // have reported success on a repair that never happened.
-    const after = await quotaRead(req, `/data/read/${AI_CREDENTIALS_TABLE}?${quotaFilter({ id })}`);
+    const after = await quotaRead(req, `/data/read/${AI_CREDENTIALS_TABLE}?${quotaFilter({ user_id: userId, id })}`);
     const afterRow = after.ok ? credentialRows(after.payload)[0] ?? null : null;
     const afterValue = String(afterRow?.encrypted_api_key ?? "").trim();
-    if (!afterValue || !storedValueIsCiphertext(afterValue)) {
+    if (!afterValue || classifyStoredCredential(afterValue) !== "ciphertext") {
       safeEvent("credential_legacy_repair_unconfirmed", { userId, credentialId: row.id });
       throw Object.assign(new Error("AI credential is unavailable"), { status: 503 });
     }
@@ -4534,6 +4676,11 @@ module.exports = {
   credentialMetadata, listOwnCredentialsDecision, saveOwnCredentialDecision,
   deleteOwnCredentialDecision, resolveStoredCredential, resolveRequestApiKey,
   encryptProviderApiKeyLocal, storedValueIsCiphertext, buildNcbPublicUrl,
+  // The rotation contract, exported so the gate drives the REAL classifier and the REAL ring rather
+  // than a copy of either. `classifyStoredCredential` is the decision that keeps an unreadable
+  // ciphertext from being rewritten as if it were plaintext; a harness that reimplemented it would
+  // pass while the shipped one stayed wrong, which is precisely the bug this closes.
+  classifyStoredCredential, credentialKeyRing, CRED_UNKNOWN_KEY,
   // The Trickster gateway's own rules, exported so the harness can test the real
   // predicates instead of a copy of them. The routes themselves are exercised over
   // HTTP through `app`, which is what proves the session guard is attached.

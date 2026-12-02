@@ -126,6 +126,28 @@ const CALLER_DELETE_BLOCKED = ['game_analysis_reports', 'replay_attempts'];
 const CALLER_DELETE_BLOCK_REFUSAL = 'game_record_via_admin_route_only';
 const CALLER_DELETE_BLOCK_DETAIL = 'analysis reports and replay attempt rows are removed only by DELETE /games/:id, which sweeps every dependent row and verifies the removal; the generic relay may not delete them one row at a time';
 const CALLER_DELETE_OWNER_COLUMN = Object.freeze({ recorded_hands: 'user_id', community_games: 'user_id' });
+/*
+ * Rows the caller's ownership of is verified on EVERY row-addressed verb, not only on `delete`.
+ *
+ * This is `guardCallerDelete` generalised (proposal R5), and it is deliberately wider than the delete
+ * map: the same `shared_readwrite` vendor policy that let one account delete another's row also let it
+ * READ and OVERWRITE that row, and a delete-only check was only ever half a rule.
+ *
+ * `user_settings` and `llm_preferences` carry a player's identity and their AI configuration; a
+ * by-id read of somebody else's row is an account-enumeration primitive, and a by-id write of it is
+ * an account takeover dressed as a settings save. `game_analysis_reports` and `replay_attempts` are
+ * listed here even though their `delete` is blocked outright above — their reads and writes still go
+ * through this path, and a Tutor report describes a named person's play.
+ *
+ * Exactly the six tables the shipped frontend addresses by id, measured against the call sites: the
+ * player's OWN rows. Cross-account viewing that the product intends (the club roster, the admin
+ * export, the public-profile directory) is query-filtered and therefore id-less, which the list-read
+ * branch below leaves working.
+ */
+const ROW_OWNER_COLUMN = Object.freeze({
+  user_settings: 'user_id', llm_preferences: 'user_id', recorded_hands: 'user_id',
+  community_games: 'user_id', replay_attempts: 'user_id', game_analysis_reports: 'user_id'
+});
 // NodeSend's own server-side ledger and per-user encrypted credential store. The browser never reads
 // or writes any of these — no call site exists — and the quota tables are `shared_readwrite` on the
 // vendor side, so they carry NO per-user row isolation: allowing them here would let any signed-in
@@ -977,43 +999,77 @@ function buildNcbGateway({ env = process.env, fetchImpl = null, log = null, gues
   }
 
   /*
-   * Proves the caller may delete THIS row, or refuses. Returns null to allow.
+   * Proves the caller may address THIS row with THIS verb, or refuses. Returns null to allow.
    *
-   * Deny-by-default in every unclear case, and each branch says which kind of unclear it was, because an
-   * administrator debugging a failed cancel needs to know whether the storage was unreachable, the row
-   * was already gone, or the row carries no owner at all:
-   *   · the ownership read itself fails or is unreadable -> 503, nothing deleted (a transport fault is not
-   *     evidence of permission, and answering 401 here would be the mass-sign-out failure this gateway
+   * This is `guardCallerDelete` widened to `read` and `update`. The widening is not a rename, and the
+   * three places where it must NOT follow the delete rule verbatim were measured on the prototype
+   * (`verify-guard-caller-row.mjs`, naive 12/13 vs designed 13/13) rather than argued:
+   *
+   *   · a LIST read (`id === ''`) bypasses the row comparison. There is no named row to own, and the
+   *     shipped app depends on unfiltered scans — `read/user_settings?limit=1000` is the public-profile
+   *     directory. Applying the delete probe verbatim turns `id=` into a filter that matches nothing and
+   *     404s every scan. List visibility is a separate decision (it needs the vendor-side policy, RLS,
+   *     not a per-row check), and pretending a per-row guard can make it is how a feature dies quietly.
+   *   · a FOREIGN row answers **404 on read** and **403 on write**. `shared_readwrite` means a row can be
+   *     addressed and missing is indistinguishable from foreign, so a 403 on a read is a row-existence
+   *     oracle handed to any signed-in account — it would say "that id exists and is not yours", which
+   *     is precisely the enumeration the write path must not enable. A write keeps 403 because the
+   *     caller needs to know a refusal, not an absence, happened.
+   *   · an OWNERLESS row (legacy, `user_id` empty) stays **readable** but is never writable or deletable.
+   *     The delete rule refused outright, which is right for a destructive verb and wrong for a read:
+   *     a player's own history written before the column existed would vanish from their own screen, so
+   *     hardening would be the outage. Readable-but-unverified is the only shape that is both.
+   *
+   * Deny-by-default in every unclear case, and each branch says which kind of unclear it was:
+   *   · the ownership read itself fails or is unreadable -> 503, nothing forwarded (a transport fault is
+   *     not evidence of permission, and answering 401 here is the mass-sign-out failure this gateway
    *     already exists to prevent);
    *   · no row with that id -> 404, the same answer the verb already gives today, so a double cancel is
    *     not turned into a new error class;
-   *   · the owner column is empty or absent -> 403 `ownership_unverifiable`. Legacy rows are not
-   *     attributed by guesswork; the handoff covers backfill, and until then the admin route serves them.
-   *   · the owner column names someone else -> 403 `not_record_owner`.
-   * The caller identity comes from the opened seal (`resolved.session.userId`), never from the request.
+   *   · the owner column is empty or absent -> 403 `ownership_unverifiable` on a write, allowed on a
+   *     read; legacy rows are not attributed by guesswork, and until the backfill lands a destructive
+   *     verb on them goes through the System Admin route;
+   *   · the owner column names someone else -> 404 on read, 403 `not_record_owner` on write.
+   * The caller identity comes from the opened seal (`resolved.session.userId`), never from the request:
+   * reading an owner off a body or query field is the exact assumption that made this path a bypass.
+   *
+   * COST, stated rather than hidden: every guarded row-addressed request performs one extra vendor read
+   * to resolve the owner. That is the price of holding a permission the storage does not enforce, and it
+   * is measured by an arm on the gate rather than left as a comment.
    */
-  async function guardCallerDelete({ table, id, ownerColumn, resolved }) {
+  async function guardCallerRow({ table, id, ownerColumn, resolved, verb = 'delete' }) {
     const callerId = String(resolved?.session?.userId ?? '').trim();
     if (callerId === '') {
-      event('ncb_gateway_delete_owner_unbound', { table });
+      event('ncb_gateway_row_unbound', { table, verb });
       return { status: 401, body: { status: 'error', data: null, error: 'invalid_session', reason: 'handle_names_no_account' } };
+    }
+    // Asymmetry 1: a list read names no row, so there is no owner to compare it against.
+    if (id === '') {
+      return verb === 'read' ? null : { status: 400, body: { status: 'error', data: null, error: 'bad_row_id' } };
     }
     const read = await ncb.data('read', table, { id: '', query: `id=${encodeURIComponent(id)}&limit=1`, cookie: resolved.cookie });
     if (read.kind !== 'ok') {
-      event('ncb_gateway_delete_ownership_unreadable', { table, kind: read.kind });
-      return { status: 503, body: { status: 'error', data: null, error: 'storage_unavailable', detail: 'the record could not be read to verify ownership; nothing was deleted' } };
+      event('ncb_gateway_row_ownership_unreadable', { table, verb, kind: read.kind });
+      return { status: 503, body: { status: 'error', data: null, error: 'storage_unavailable', detail: 'the record could not be read to verify ownership; nothing was forwarded' } };
     }
     const rows = Array.isArray(read.json?.data) ? read.json.data : [];
     const row = rows.find((candidate) => String(candidate?.id ?? '') === String(id));
     if (!row) return { status: 404, body: { status: 'error', data: null, error: 'not_found_or_not_yours' } };
     const owner = String(row?.[ownerColumn] ?? '').trim();
     if (owner === '') {
-      event('ncb_gateway_delete_owner_missing', { table });
+      // Asymmetry 3: readable, never writable.
+      if (verb === 'read') {
+        event('ncb_gateway_ownerless_read_allowed', { table });
+        return null;
+      }
+      event('ncb_gateway_row_owner_missing', { table, verb });
       return { status: 403, body: { status: 'error', data: null, error: 'ownership_unverifiable', detail: 'this row carries no owner value, so the relay cannot confirm it belongs to you; it must be removed through the System Admin game route' } };
     }
     if (owner !== callerId) {
-      event('ncb_gateway_delete_denied_foreign', { table });
-      return { status: 403, body: { status: 'error', data: null, error: 'not_record_owner', detail: 'a player may delete only their own records' } };
+      event('ncb_gateway_row_denied_foreign', { table, verb });
+      // Asymmetry 2: a read must not disclose that the row exists.
+      if (verb === 'read') return { status: 404, body: { status: 'error', data: null, error: 'not_found_or_not_yours' } };
+      return { status: 403, body: { status: 'error', data: null, error: 'not_record_owner', detail: 'a player may read or write only their own records' } };
     }
     return null;
   }
@@ -1089,18 +1145,46 @@ function buildNcbGateway({ env = process.env, fetchImpl = null, log = null, gues
         event('ncb_gateway_data_unauthenticated', { reason: resolved.kind, verb: verbName, table });
         return reply(res, 401, { status: 'error', data: null, error: 'invalid_session', reason: resolved.kind });
       }
+      // The only owner authority on this path. Everything below compares against or stamps this value,
+      // and it is read from the opened seal — never from a body or query field.
+      const callerId = String(resolved.session?.userId ?? '').trim();
 
-      /* Owner verification for the one destructive verb the player app legitimately uses.
+      /* Owner verification on every row-addressed verb the player path can exercise.
        * The row is read on the CALLER's own credential first, and the stored owner column is compared to
        * the identity inside the SEALED HANDLE — not to a body or query field, which is the exact
        * assumption that made this path a bypass. Every unreadable or unattributable case denies. */
-      if (verbName === 'delete' && CALLER_DELETE_OWNER_COLUMN[table]) {
-        const refusal = await guardCallerDelete({ table, id, ownerColumn: CALLER_DELETE_OWNER_COLUMN[table], resolved });
+      if (ROW_OWNER_COLUMN[table] && ['read', 'update', 'delete'].includes(verbName)) {
+        const refusal = await guardCallerRow({ table, id, ownerColumn: ROW_OWNER_COLUMN[table], resolved, verb: verbName });
         if (refusal) return reply(res, refusal.status, refusal.body);
       }
 
+      /* A create's owner is the sealed caller, always — never a body field, and never merely removed.
+       *
+       * The proposal said STRIP a caller-supplied `user_id` from a forwarded create, and that is what the
+       * prototype measured. It measured it against a fake that overrode `user_id` from the session on
+       * create, which is the very protection under test, so stripping looked free. Against the vendor as
+       * this gateway documents it (`shared_readwrite`, body taken at face value — which is WHY
+       * `recordedHandsService`/`replayEligibility.js:117`/`settingsService.js:65` write `user_id`
+       * themselves on every insert) stripping is self-defeating: it deletes the only ownership data the
+       * guard above reads, so every new row becomes ownerless, and the owner's own next UPDATE or DELETE
+       * answers 403 `ownership_unverifiable`. Recorder cancel, unpublish and settings save would be the
+       * regressions, caused by the hardening.
+       *
+       * ASSIGNING the sealed id holds the same security property — a caller cannot mint a row owned by
+       * somebody else — and it survives either vendor behaviour: if the vendor ever does stamp, the
+       * forced value is the one it would have written anyway. It also makes a new ownerless row
+       * unreachable through this path, which is what the isolation claim needs going forward.
+       *
+       * Scoped to the tables this map owns deliberately. `update` is not stamped here because the by-id
+       * path is already owner-checked above, so a reparent attempt fails closed as a foreign write. */
       const body = ['create', 'update'].includes(verbName) && req.body !== undefined
-        ? JSON.stringify(req.body) : undefined;
+        ? JSON.stringify((() => {
+            const b = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? { ...req.body } : req.body;
+            if (verbName === 'create' && b && typeof b === 'object' && !Array.isArray(b) && ROW_OWNER_COLUMN[table] && callerId !== '') {
+              b[ROW_OWNER_COLUMN[table]] = callerId;
+            }
+            return b;
+          })()) : undefined;
       const result = await ncb.data(verbName, table, { id, query, body, cookie: resolved.cookie });
 
       if (result.kind === 'unreachable' || result.kind === 'upstream_error') {
@@ -1313,6 +1397,10 @@ module.exports = {
   // The game-record DELETE narrowing, as data — same reason as above: the gate asserts the shipped sets
   // and the refusal names, so a policy edited in one place cannot pass a test written against the other.
   CALLER_DELETE_BLOCKED, CALLER_DELETE_BLOCK_REFUSAL, CALLER_DELETE_OWNER_COLUMN,
+  // The widened owner map, as data: a gate asserts the shipped set of tables that carry a row-level
+  // check and the column each one is compared on, instead of re-typing them and passing while the
+  // shipped map drifts.
+  ROW_OWNER_COLUMN,
   extractUpstreamAuthCode, authErrorFields, AUTH_ERROR_CONTRACT, AUTH_BUCKET_CONTRACT, INVITATION_REFUSAL_CONTRACT,
   FALLBACK_BUCKET, UNKNOWN_CODE_MESSAGE_KEY, CODE_SHAPE
 };

@@ -480,18 +480,39 @@ console.log('\n── ORPHAN: are the other twelve credential rows required? ─
     listReads.length === 0, `${store.state.calls.filter((c) => c.table === CRED).length} credential calls, ${listReads.length} of them list reads`);
 
   // Every source file this repo ships, scanned for the table name.
+  //
+  // READER UNIVERSE = CODE FILES ONLY, and the reason is the arm's own wording. It claims the only
+  // shipped files with a CODE reference are the resolver and the gateway prohibition. A markdown
+  // document is neither shipped nor capable of issuing a read, so counting it as a reader makes the
+  // arm fail on prose — in this repo's own tree, where three tracked proposals in docs/ name the
+  // table, and in any review tree that adds a report. That measures documentation volume, not access
+  // paths, and it is a false positive, not a finding.
+  //
+  // The narrowing is deliberately the WALK ONLY. `.js`, `.mjs`, `.cjs`, `.json`, `Dockerfile` and
+  // `.env.example` all stay in the universe, because a config or a container file CAN name a table
+  // and be read by something at runtime. Only `.md` leaves it. Every assertion below is untouched, so
+  // a new code path to the table still reddens this arm, and the docs are reported rather than
+  // silently dropped — an exclusion a reader cannot see is how a blind spot is built.
   const skip = new Set(['node_modules', '.git', '.qwen']);
   const files = [];
   (function walk(dir) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (entry.isDirectory()) { if (!skip.has(entry.name)) walk(path.join(dir, entry.name)); continue; }
-      if (/\.(js|mjs|cjs|json|md|example)$/.test(entry.name) || entry.name === 'Dockerfile') files.push(path.join(dir, entry.name));
+      if (/\.(js|mjs|cjs|json|example)$/.test(entry.name) || entry.name === 'Dockerfile') files.push(path.join(dir, entry.name));
     }
   })(ROOT);
-  const readers = files.filter((f) => {
-    const text = fs.readFileSync(f, 'utf8');
-    return text.includes('system_ai_credentials') && !/verify-|\.env\.example|REPORT/.test(path.basename(f));
-  }).map((f) => path.relative(ROOT, f).replace(/\\/g, '/'));
+  const namesTable = (f) => fs.readFileSync(f, 'utf8').includes('system_ai_credentials');
+  const readers = files.filter((f) => namesTable(f) && !/verify-|\.env\.example|REPORT/.test(path.basename(f)))
+    .map((f) => path.relative(ROOT, f).replace(/\\/g, '/'));
+  // Informational: documentation that names the table. Printed, never asserted.
+  const docMentions = [];
+  (function walkDocs(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) { if (!skip.has(entry.name)) walkDocs(full); continue; }
+      if (/\.md$/i.test(entry.name) && namesTable(full)) docMentions.push(path.relative(ROOT, full).replace(/\\/g, '/'));
+    }
+  })(ROOT);
   // bridge.js names the table in prose only. A reference on a CODE line would be a path to the table,
   // and that is the distinction this arm exists to make: prose about a table cannot read a row of it.
   // Decided per line, because a backtick inside a comment is prose and a quoted regex would call it code.
@@ -505,7 +526,7 @@ console.log('\n── ORPHAN: are the other twelve credential rows required? ─
   check('ORPHAN-3 [SRC] the only shipped files with a CODE reference to the credential table are the resolver and the gateway prohibition; every bridge.js mention is a comment line',
     readers.length === 3 && readers.includes('ncb/systemAiCredentials.js') && readers.includes('ncb/gateway.js')
     && readers.includes('bridge.js') && bridgeProse.length === 0 && resolverCode > 0 && gatewayCode > 0,
-    `bridge.js code lines=${bridgeProse.length} (lines ${bridgeProse.map((b) => b.n).join(',') || 'none'}) resolver=${resolverCode} gateway=${gatewayCode}`);
+    `code readers=[${readers.join(',')}] (docs naming the table are outside the reader universe and are NOT counted: ${docMentions.length} — ${docMentions.join(',') || 'none'}) | bridge.js code lines=${bridgeProse.length} (lines ${bridgeProse.map((b) => b.n).join(',') || 'none'}) resolver=${resolverCode} gateway=${gatewayCode}`);
   const gw = fs.readFileSync(path.join(ROOT, 'ncb', 'gateway.js'), 'utf8');
   check('ORPHAN-4 [SRC] the browser gateway refuses that table on EVERY verb, so no client path can reach an unreferenced row',
     /const CREDENTIAL_TABLES = \['system_ai_credentials'\]/.test(gw)
