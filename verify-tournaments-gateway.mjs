@@ -2026,7 +2026,12 @@ const NODE_ONLY_REASONS = Object.freeze(['tournament_read_unreadable', 'tourname
   // A deployment that never named the column holding the application owner. The browser needs no
   // translation for it: it is a server state, not something the caller did, and the generic
   // "unavailable" copy is the honest rendering of it.
-  'tournament_identity_column_unconfigured']);
+  'tournament_identity_column_unconfigured',
+  // (h3, 2026-12-02) The attempt row was written but the row read back does not hold the provenance this
+  // session was authorized to write. Same class as the two above: a storage-confirmation failure the
+  // caller cannot cause and cannot fix, so it rides the generic unavailable copy rather than a new
+  // translation. It is NOT a caller error, which is why it is not 4xx and not in the client's switch.
+  'attempt_identity_unverified']);
 const contractReasons = contract ? contract.TOURNAMENT_GATEWAY_REASONS : [];
 // Server-answerable names, minus the ones that describe a backend state no caller caused.
 const statusReasonNames = Object.keys(tournamentStoreErrorStatus);

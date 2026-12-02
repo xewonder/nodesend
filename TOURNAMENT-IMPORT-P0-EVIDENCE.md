@@ -211,3 +211,90 @@ Backend: nothing to deploy for this cause; `da49f84` on `main` already reports i
 Blocker: the two `ALTER TABLE` statements above, which are vendor-side DDL and outside this turn's
 restrictions. Until they run, every 32-board PBN import will keep failing 0/32 — correctly, loudly, and
 now with the reason named.
+
+---
+
+## 11. Attempt-result provenance — what is server-enforced today, and the half that is not (h3, 2026-12-02)
+
+Branch `h3/tourn-ns`, on top of published main `12b1095`. This section is the honest split of one defect
+into the part the relay CAN enforce with no schema change and the part it cannot.
+
+### 11.1 CLOSED — the attempt read-back is now verified against the authorized provenance
+
+**The defect.** `recordAttempt` asked storage for a row by id and reported whatever came back as *this*
+attempt, and it built its answer partly from the **request** (`recorded_hand_id: handId`) rather than from
+the row. "A row was read back" is not "the row read back is the one this session was authorized to write".
+Every other read in this file already re-checks the returned row against the scope that was asked for —
+`getBoard` at `tournaments/tournamentNcbStore.js:585`, `listAttempts`, `listParticipants` — so the write
+path was the only place that trusted the *query* instead of the *data*. That is how a play can be filed
+under one identity and then be told back that it was filed under another.
+
+**The fix** (`tournaments/tournamentNcbStore.js`):
+
+| What | Where |
+|---|---|
+| The provenance roles, as data | `:1010` `ATTEMPT_PROVENANCE_FIELDS` = `tournamentId`, `boardNumber`, `recordedHandId`, `userId` |
+| The comparison, returning **column names only** | `:1018` `attemptProvenanceDivergence` |
+| The answer is built from the stored row, never the request | `:1025` `shapeAttempt` |
+| Fresh-write guard | `:1114` → `attempt_identity_unverified` |
+| Replay/duplicate guard (same re-assertion before calling a row "your own replay") | `:1092` |
+| Status mapping | `tournaments/tournamentAuthorization.js:841` → **502** |
+
+The expected values are the ones the **route** derived: `tournamentId` from the header row storage
+returned, `userId` from the authenticated session (`tournamentAuthorization.js:1265` onward),
+`boardNumber` from the board row that had to exist at `:1270`. **Nothing here reads a browser-supplied
+provenance field** — the body allow-list is still exactly `board_number`, `original_seat`,
+`recorded_hand_id` (`:113`), and any extra key is refused by `refuseIdentityFieldsIn` (`:164`) via
+`validateTournamentRequestShape` (`:175`).
+
+`original_seat` is deliberately **not** in the provenance set: it is presentation, not identity — no
+authorization rule, standings figure or attribution reads it — and refusing a real play because one
+deployment preserved a spelling differently would be a false 502. It is still answered from the row.
+Arms `V1b` and `P4` pin both halves of that decision.
+
+A divergent row is **left in storage**. This method cannot tell whether that row is the caller's or
+somebody else's, and deleting a row it cannot identify would be a write this request has no authority to
+make — the same reasoning that makes `duplicate_import` delete nothing. `V2c` asserts the refusal does not
+quietly tidy up.
+
+### 11.2 STILL BLOCKED — the relay still cannot tell a club hand from a tournament hand
+
+This is **not** closed, and the wording must stay at "not enforced", never "server-enforced provenance".
+
+Arm `A13` (this gate) still passes, and arm **H3** of the independent
+`verify-club-attempt-provenance.mjs` (Agent C's file, `h2-c-ns`) still measures a colliding write being
+**ACCEPTED** server-side: a stranger tournament whose id equals a club collection id, owning the same
+board number, cannot be distinguished from a club play, because the distinguishing fact lives in
+`recorded_hands` — which this mount is forbidden to name:
+
+* the agreed table roles are a frozen three at `tournaments/tournamentSchema.js:84-88`;
+* a fourth role is **refused at boot**, not ignored, at `:196` (`tables.<role> is not one of the agreed
+  three tournament table roles`) and `:199` (same for `columns`);
+* the reason is stated at `:72` — the club tables are that feature's authority, and a second membership
+  rule would mean two answers to "is this person in that club".
+
+A bogus `recorded_hand_id` still returns **200** and the vendor call trail still shows
+`/recorded_hands` was **never dialled** (`A13`'s own assertion). The residue arm `V7` here records the
+second half of the limit: the new guard refuses the *report*, not the *row*, so a divergent attempt still
+surfaces in the server-derived roster under whatever player column storage holds.
+
+**What closes it — one of these, both upstream of this repository:**
+
+1. **Grant the tournament service account a recorded-hand read and refuse with a named 422**
+   (`club_provenance_refused`). Requires a *fourth* table role, so it needs an owner decision that
+   changes `tournamentSchema.js:84-88` plus a narrow, read-only bridge — not a second membership rule.
+   Preferred: it needs **no DDL** and it makes the refusal authoritative at the write.
+2. **A server-written provenance column** on `tournament_attempts` (e.g. `source_library`), stamped by
+   the relay from the route it served and **never** accepted from a body. That is
+   `ALTER TABLE tournament_attempts ADD COLUMN …` — vendor DDL the owner executes through NCB MCP, plus
+   the backfill rule for existing rows, which is where the honest difficulty is: rows already written
+   cannot be re-attributed, so a migration must decide whether unknown legacy provenance fails closed or
+   is grandfathered. Per the standing result-routing rule, **unknown provenance must fail closed**, so
+   grandfathering would be a deliberate, recorded exception rather than a default.
+3. Either way, the **result recomputation** that would make `tournament_scores` more than a closed table
+   still needs the double-dummy engine, which lives in the browser and the Play service, not here.
+   `tournament_scores` remains CLOSED and standings remain completion-based (`basis:'attempt-rows'`,
+   the word "score" absent from the answer — arms `A3`/`A12`).
+
+No migration, no DDL, no RLS change and no live NCB call were made for any of the above.
+

@@ -141,7 +141,17 @@ const COLUMNS = {
   tournament_boards: ['id', 'tournament_id', 'board_number', 'dealer', 'vulnerability', 'hands_json', 'tags_json', 'created_at', 'user_id'],
   tournament_attempts: ['id', 'tournament_id', 'board_number', 'recorded_hand_id', 'original_seat', 'player_user_id', 'created_at', 'user_id']
 };
-const policy = { rls: 'private', signIns: 0, failSignIn: false, failData: false, unique: true };
+const policy = { rls: 'private', signIns: 0, failSignIn: false, failData: false, unique: true,
+  /*
+   * (h3, 2026-12-02) A hook that corrupts what the VENDOR actually keeps for an attempt write, so the
+   * row read back is not the row the authorized request wrote. This models storage states the relay
+   * cannot see any other way in a test: a column default or trigger that rewrites `player_user_id`, a
+   * create response whose `id` names a different row, a write that landed under another set after a
+   * partially applied filter. Without it the identity guard below is UNREACHABLE code and a green
+   * suite would credit the relay with a check it never runs — the exact failure mode arms N1/N4 exist
+   * for elsewhere in this file. Null means the vendor stores what it was sent.
+   */
+  corruptAttemptRow: null };
 /*
  * THE VENDOR'S UNIQUE INDEXES, modelled. `tournaments/tournamentSchema.js:119-122` declares the three
  * the authorization model depends on, and `tournamentNcbStore.js:1018` turns a vendor duplicate
@@ -235,6 +245,11 @@ globalThis.fetch = async (url, init = {}) => {
       if (clash) return json({ status: 'failed', error: clash }, 422);
       const { user_id: claimed, ...stored } = body ?? {};
       const row = { id: String(rows[table].length + 500), ...stored, user_id: SERVICE_ID };
+      if (table === 'tournament_attempts' && typeof policy.corruptAttemptRow === 'function') {
+        // The vendor kept something other than what it was sent. Applied AFTER the row is built so the
+        // divergence is storage's doing, not the relay's request.
+        Object.assign(row, policy.corruptAttemptRow(row) ?? {});
+      }
       list.push(row);
       return json({ status: 'success', data: { ...row } });
     }
@@ -734,6 +749,93 @@ check('A13. KNOWN GAP, MEASURED: the relay records an attempt whose recorded_han
   invented.status === 200 && rows.tournament_attempts.some((r) => String(r.recorded_hand_id) === 'zzz-never-played')
     && !calls.data.some((row) => /\/recorded_hands/.test(row.pathname)),
   `status=${invented.status} noRecordedHandRead=${!calls.data.some((row) => /\/recorded_hands/.test(row.pathname))}`);
+
+// ── THE ATTEMPT READ-BACK IDENTITY GUARD (h3, 2026-12-02) ────────────────────────────────────────
+/*
+ * `tournamentNcbStore.recordAttempt` now re-asserts the four provenance roles on the row it reads back
+ * against the values the ROUTE derived from the session and from storage. To test that at all, the
+ * vendor model has to be capable of NOT storing what it was sent — hence `policy.corruptAttemptRow`.
+ * Each case below posts one clean, authorized attempt and changes only what the vendor kept.
+ */
+const attemptSet = async () => {
+  resetStorage();
+  policy.corruptAttemptRow = null;
+  const id = (await call('POST', '/tournaments', {
+    token: 'tok-admin', body: { name: 'Readback Guard', visibility: 'public', boards: [legalBoard(1), legalBoard(2)] }
+  })).body?.data?.id;
+  await call('POST', `/tournaments/${id}/publish`, { token: 'tok-admin' });
+  return id;
+};
+const postAttempt = async (id, handId = '9100') => call('POST', `/tournaments/${id}/attempts`, {
+  token: 'tok-owner', body: { board_number: '1', original_seat: 'South', recorded_hand_id: handId }
+});
+const guardRow = () => rows.tournament_attempts.at(-1) ?? null;
+
+// V1 is the control that keeps the guard from being a blanket refusal: an ordinary play must still be
+// recorded. Without it a green V2-V6 could simply mean the attempt route is broken for everybody.
+const guardSet = await attemptSet();
+const guardClean = await postAttempt(guardSet, '9100');
+check('V1. CONTROL the guard is not a blanket refusal: a vendor that stores what it was sent still records the attempt (200, one row)',
+  guardClean.status === 200 && rows.tournament_attempts.length === 1
+    && String(guardClean.body?.data?.recorded_hand_id ?? '') === '9100',
+  `${guardClean.status}/${guardClean.body?.error} rows=${rows.tournament_attempts.length} data=${JSON.stringify(guardClean.body?.data ?? null).slice(0, 160)}`);
+
+// V1b pins the OTHER half of the contract, which a guard that only refuses cannot show: the answer is
+// read FROM THE ROW. `original_seat` is deliberately outside the provenance set (it is presentation, and
+// refusing a play because a column preserved a spelling differently would be a false 502), so a seat
+// drift must still succeed AND must be reported as the stored seat, not as the one that was asked for.
+// Without this arm, a store that echoed the request would pass V1 through V7 unchanged.
+const seatSet = await attemptSet();
+policy.corruptAttemptRow = () => ({ original_seat: 'East' });
+const seatDrift = await postAttempt(seatSet, '9160');
+policy.corruptAttemptRow = null;
+check('V1b. original_seat is presentation, not provenance: a seat drift still records (200, no false 502) and the answer reports the STORED seat rather than echoing the request',
+  seatDrift.status === 200 && String(seatDrift.body?.data?.original_seat ?? '') === 'East'
+    && String(guardRow()?.original_seat ?? '') === 'East',
+  `${seatDrift.status}/${seatDrift.body?.error} answeredSeat=${JSON.stringify(seatDrift.body?.data?.original_seat ?? null)} stored=${JSON.stringify(guardRow()?.original_seat ?? null)}`);
+
+for (const [label, corrupt, expectName] of [
+  ['V2', () => ({ player_user_id: '7' }), 'attempt_identity_unverified'],
+  ['V3', () => ({ player_user_id: '' }), 'attempt_identity_unverified'],
+  ['V4', () => ({ tournament_id: '999999' }), 'attempt_identity_unverified'],
+  ['V5', () => ({ board_number: '9' }), 'attempt_identity_unverified'],
+  ['V6', () => ({ recorded_hand_id: 'a-different-hand' }), 'attempt_identity_unverified']
+]) {
+  const id = await attemptSet();
+  policy.corruptAttemptRow = corrupt;
+  const r = await postAttempt(id, '9150');
+  const row = guardRow();
+  // The refusal must be NAMED, must NOT be reported as a recorded attempt, and must NOT quietly delete
+  // the divergent row (deleting a row this request cannot identify would be an unauthorized write).
+  check(`${label}. a read-back whose ${label === 'V2' ? 'player column names ANOTHER account' : label === 'V3' ? 'player column is EMPTY' : label === 'V4' ? 'tournament_id is a DIFFERENT set' : label === 'V5' ? 'board_number is a DIFFERENT board' : 'recorded_hand_id is a DIFFERENT hand'} is refused as ${expectName} (502) and is never presented as a recorded attempt`,
+    r.status === 502 && String(r.body?.error) === expectName
+      && r.body?.data === undefined && !JSON.stringify(r.body ?? {}).includes('replayed'),
+    `${r.status}/${r.body?.error} data=${JSON.stringify(r.body?.data ?? null).slice(0, 90)}`);
+  if (label === 'V2') {
+    check('V2b. the guard names the DIVERGING COLUMN and never echoes the foreign row\'s values into the answer',
+      typeof r.body?.detail === 'string' && r.body.detail.includes('player_user_id')
+        && !JSON.stringify(r.body).includes('"7"'),
+      String(r.body?.detail ?? '').slice(0, 200));
+    check('V2c. nothing was deleted to make the refusal tidy — the divergent row is left for an operator and the answer says so',
+      rows.tournament_attempts.length === 1 && String(row?.player_user_id) === '7'
+        && /left in storage|nothing was deleted|operator/i.test(String(r.body?.detail ?? '')),
+      `rows=${rows.tournament_attempts.length} detail=${String(r.body?.detail ?? '').slice(0, 140)}`);
+  }
+}
+policy.corruptAttemptRow = null;
+
+// The residue this guard cannot remove, asserted as a FACT so it stays visible: refusing the REPORT does
+// not un-write the row, so a divergent attempt still surfaces in the derived roster under whatever
+// player column storage holds. Closing that needs the recorded-hand read, not more refusal.
+const residueId = await attemptSet();
+policy.corruptAttemptRow = () => ({ player_user_id: '7' });
+await postAttempt(residueId, '9170');
+policy.corruptAttemptRow = null;
+const residueRoster = await call('GET', `/tournaments/${residueId}/participants`, { token: 'tok-admin' });
+check('V7. LIMITATION, MEASURED: the refusal stops the REPORT, not the ROW — a divergent attempt still appears in the server-derived roster under the player column storage holds, so full enforcement still needs the recorded-hand read (see TOURNAMENT-IMPORT-P0-EVIDENCE.md section 11)',
+  residueRoster.status === 200 && String(residueRoster.body?.data?.basis) === 'attempt-rows'
+    && (residueRoster.body?.data?.participants ?? []).some((p) => String(p.user_id) === '7'),
+  `roster=${JSON.stringify((residueRoster.body?.data?.participants ?? []).map((p) => p.user_id))}`);
 
 // ── teardown and verdict ───────────────────────────────────────────────────────────────────────
 await new Promise((resolve) => server.close(resolve));

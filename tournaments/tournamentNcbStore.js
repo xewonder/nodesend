@@ -998,10 +998,71 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
   }
 
   /**
+   * The provenance tuple of one attempt row, as DATA, so the write path can re-assert every part of it
+   * against the row storage actually holds instead of trusting the filter it asked with.
+   *
+   * `original_seat` is deliberately NOT in this set. It is presentation, not provenance: no
+   * authorization rule, standings figure or attribution reads it, and refusing a write because one
+   * deployment's column preserved a spelling differently would be a 502 on a play that is genuinely
+   * fine. It is still ANSWERED from the stored row rather than echoed, so the client is never told a
+   * seat storage does not hold.
+   */
+  const ATTEMPT_PROVENANCE_FIELDS = Object.freeze(['tournamentId', 'boardNumber', 'recordedHandId', 'userId']);
+
+  /**
+   * Compares the row storage handed back against what THIS authorized request was allowed to write, and
+   * returns the names of the roles that diverge (empty means agreement). Only role NAMES are returned,
+   * never the values: a divergent row can belong to another player, and echoing its contents into a
+   * response body would publish somebody else's identifiers to the caller who tripped the check.
+   */
+  function attemptProvenanceDivergence(row, expected) {
+    return ATTEMPT_PROVENANCE_FIELDS
+      .filter((field) => eq(row?.[C.attempts[field]]) !== eq(expected[field]))
+      .map((field) => C.attempts[field]);
+  }
+
+  /** The answer this store gives about an attempt: always the STORED row, never the request. */
+  function shapeAttempt(row, { replayed = false } = {}) {
+    return {
+      id: eq(row[C.attempts.id]),
+      tournament_id: eq(row[C.attempts.tournamentId]),
+      board_number: eq(row[C.attempts.boardNumber]),
+      recorded_hand_id: eq(row[C.attempts.recordedHandId]),
+      original_seat: eq(row[C.attempts.originalSeat]),
+      user_id: eq(row[C.attempts.userId]),
+      ...(replayed ? { replayed: true } : {})
+    };
+  }
+
+  /**
    * Records that this account played this board, pointing at BridgeMind's recorded hand. The id of that
    * recording is the only handle stored: no score, no result, no replay — the gameplay layer owns the
    * content, this row owns the link, and UNIQUE(recorded_hand_id) is what stops one hand being filed
    * as two players' attempts.
+   *
+   * THE READ-BACK IS EVIDENCE, NOT A CONFIRMATION (closed 2026-12-02). Until now this method asked for a
+   * row by id and reported whatever came back as THIS attempt, so a vendor answer that matched a
+   * different row than the one written — a filter the deployment named loosely, a row whose player
+   * column landed empty, a replay that landed under another set — was reported to the player and to the
+   * standings as a verified write. Every other read in this file re-checks the row it got against the
+   * scope it asked for (`getBoard`, `listAttempts`, `listParticipants`); the write was the only place
+   * that trusted the query instead of the data, which is exactly how a club play can be filed as a
+   * tournament attempt and then be told back that it is a tournament attempt.
+   *
+   * So the four provenance roles are now re-asserted on the stored row against the values the ROUTE
+   * derived from the session and from the tournament header it read — never from the request body, which
+   * carries no provenance field by contract (`client_identity_refused`). A divergence answers
+   * `attempt_identity_unverified` (502) and is NOT reported as a recorded attempt.
+   *
+   * The row that diverged is left in place deliberately: this method cannot tell whether it is the
+   * caller's or somebody else's, and deleting a row it cannot identify would be a write this request has
+   * no authority to make — the same reasoning that makes `duplicate_import` delete nothing. Cleanup is
+   * therefore an operator action named in the detail, not a silent guess.
+   *
+   * WHAT THIS DOES NOT DO: it does not learn which LIBRARY a hand id came from. That needs a
+   * `recorded_hands` read this mount is forbidden to declare (tournaments/tournamentSchema.js,
+   * AGREED_TABLE_ROLES plus the "not one of the agreed three" refusals) or a server-written source
+   * column, which is DDL. See TOURNAMENT-ATTEMPT-PROVENANCE.md.
    */
   async function recordAttempt({ tournamentId, boardNumber, recordedHandId, originalSeat, userId }) {
     const handId = eq(recordedHandId);
@@ -1026,14 +1087,16 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
         && eq(existing[C.attempts.tournamentId]) === eq(tournamentId)
         && eq(existing[C.attempts.boardNumber]) === eq(boardNumber)
         && eq(existing[C.attempts.userId]) === eq(userId)) {
-        return {
-          id: eq(existing[C.attempts.id]),
-          board_number: eq(existing[C.attempts.boardNumber]),
-          recorded_hand_id: handId,
-          original_seat: eq(existing[C.attempts.originalSeat]),
-          user_id: eq(existing[C.attempts.userId]),
-          replayed: true
-        };
+        // The replay is reported from the row, with the hand id re-asserted rather than assumed: the
+        // lookup was BY that id, so a row that does not actually hold it is not this attempt's replay.
+        const replayDivergence = attemptProvenanceDivergence(existing, { tournamentId, boardNumber, recordedHandId: handId, userId });
+        if (replayDivergence.length > 0) {
+          return {
+            error: 'attempt_identity_unverified',
+            detail: `a row was found for that recorded_hand_id but it does not hold the attempt this request authorized (divergent column(s): ${replayDivergence.join(', ')}); no attempt is reported and nothing was deleted`
+          };
+        }
+        return shapeAttempt(existing, { replayed: true });
       }
       return { error: 'bad_request', detail: `recorded_hand_id "${handId}" is already recorded as a different attempt` };
     }
@@ -1044,13 +1107,18 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
     if (!confirmed || confirmed.unavailable) {
       return { error: 'write_unverified', detail: 'the attempt row could not be read back' };
     }
-    return {
-      id: eq(confirmed[C.attempts.id]),
-      board_number: eq(confirmed[C.attempts.boardNumber]),
-      recorded_hand_id: handId,
-      original_seat: eq(confirmed[C.attempts.originalSeat]),
-      user_id: eq(confirmed[C.attempts.userId])
-    };
+    // THE POINT OF THIS GUARD: "a row came back" is not "the row that came back is the one this session
+    // was authorized to write". The expected values are the ones the ROUTE derived — tournamentId from a
+    // header row it read from storage, userId from the authenticated session, boardNumber from the board
+    // row that had to exist — so nothing here depends on a browser-supplied provenance field.
+    const divergence = attemptProvenanceDivergence(confirmed, { tournamentId, boardNumber, recordedHandId: handId, userId });
+    if (divergence.length > 0) {
+      return {
+        error: 'attempt_identity_unverified',
+        detail: `the attempt row read back does not match what this session was authorized to write (divergent column(s): ${divergence.join(', ')}); it is not reported as a recorded attempt, and it is left in storage for an operator because this request cannot tell whose row it is`
+      };
+    }
+    return shapeAttempt(confirmed);
   }
 
   /**

@@ -834,6 +834,11 @@ const TOURNAMENT_STORE_ERROR_STATUS = Object.freeze({
   // and the vocabulary publishes it in both directions (gate arm 12g).
   invalid_description: 400,
   invalid_recorded_hand_id: 400, invalid_dealer: 400, invalid_vulnerability: 400,
+  // The attempt write landed and the row read back does not carry the provenance this session was
+  // authorized to write. 502, exactly like `write_unverified`, because the caller did nothing wrong: a
+  // valid body passed every rule, and what failed is the relay's ability to confirm what storage holds.
+  // A 4xx here would tell the player their own play was invalid, which is a claim this code cannot make.
+  attempt_identity_unverified: 502,
   no_boards: 400, too_many_boards: 400, delete_requires_confirmation: 400,
   write_unverified: 502,
   // "The storage could not be read" is the only honest answer for a list read that came back as
