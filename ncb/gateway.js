@@ -473,8 +473,22 @@ function parseAllowList(env) {
 
 function parseTables(env) {
   const raw = String(env.NCB_TABLE_ALLOWLIST || '').split(',').map((s) => s.trim()).filter(Boolean);
-  const list = (raw.length ? raw : DEFAULT_TABLES).filter((t) => !NEVER_THROUGH_THE_GATEWAY.includes(t));
+  // CASE IS NOT A DOOR. MySQL resolves table names case-insensitively under `lower_case_table_names=1`
+  // (the default on Windows and common on shared hosting), so a deployment that wrote
+  // `NCB_TABLE_ALLOWLIST=PERSONAL_BOARDS` would keep that name through an exact-match blocklist filter,
+  // the request would then match the exact-match allowlist too, and the relay would forward a mixed-case
+  // name that the vendor resolves to the real private table. The filter therefore folds.
+  // The membership test below stays EXACT on purpose: folding it would let `RECORDED_HANDS` through on a
+  // rule written for `recorded_hands`, which widens what the relay may serve. This changes only which
+  // names are refused, never which names are allowed.
+  const blocked = NEVER_THROUGH_THE_GATEWAY.map((name) => String(name).toLowerCase());
+  const list = (raw.length ? raw : DEFAULT_TABLES).filter((t) => !blocked.includes(String(t).trim().toLowerCase()));
   return [...new Set(list)];
+}
+
+/** The blocked-name comparison used by the named refusals: exact name, or that name in any other case. */
+function isBlockedName(names, table) {
+  return names.includes(table) || names.includes(String(table || '').trim().toLowerCase());
 }
 
 const GATEWAY_PREFIX = '/ncb';
@@ -1022,8 +1036,10 @@ function buildNcbGateway({ env = process.env, fetchImpl = null, log = null, gues
       }
       // The personal family, refused at the SAME point in the flow and with the same precedence —
       // before the credential is parsed, so the answer is a fact about the table, never a session
-      // problem the caller does not have.
-      if (PERSONAL_TABLES.includes(table)) {
+      // problem the caller does not have. The comparison folds case for the same measured reason as
+      // `parseTables`: `PERSONAL_BOARDS` names this family, and an exact-match test is one that a
+      // mixed-case request walks straight past into the generic verb.
+      if (isBlockedName(PERSONAL_TABLES, table)) {
         event('ncb_gateway_personal_table_refused', { table, verb: verbName });
         return reply(res, 403, {
           status: 'error', data: null,
@@ -1181,7 +1197,7 @@ function buildNcbGateway({ env = process.env, fetchImpl = null, log = null, gues
     // have, so the anonymous family carries the same named refusal, for the same reason as above:
     // PUBLIC_TABLES is `user_codes` only today, and this makes "somebody widened the public set"
     // unable to publish a personal row even accidentally.
-    if (PERSONAL_TABLES.includes(table)) {
+    if (isBlockedName(PERSONAL_TABLES, table)) {
       event('ncb_gateway_public_personal_table_refused', { table });
       return reply(res, 403, {
         status: 'error', data: null,
@@ -1293,7 +1309,7 @@ module.exports = {
   // The tournament narrowing, as data: a gate asserts the blocked set and the refusal NAME the caller
   // receives, rather than re-typing them and passing while the shipped surface drifts.
   TOURNAMENT_TABLES, TOURNAMENT_GATEWAY_REFUSAL, TOURNAMENT_GATEWAY_DETAIL, AUTHORITY_TABLES, PLAYER_TABLE_WRITE_POLICY,
-  PERSONAL_TABLES, PERSONAL_GATEWAY_REFUSAL, PERSONAL_GATEWAY_DETAIL,
+  PERSONAL_TABLES, PERSONAL_GATEWAY_REFUSAL, PERSONAL_GATEWAY_DETAIL, isBlockedName,
   // The game-record DELETE narrowing, as data — same reason as above: the gate asserts the shipped sets
   // and the refusal names, so a policy edited in one place cannot pass a test written against the other.
   CALLER_DELETE_BLOCKED, CALLER_DELETE_BLOCK_REFUSAL, CALLER_DELETE_OWNER_COLUMN,

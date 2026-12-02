@@ -660,7 +660,18 @@ let playRowSeen = null;
 }
 
 // ══ 10. the REAL frontend domain + repository + transport over this API ══
-const feRoot = process.env.PERSONAL_FRONTEND_ROOT ?? path.resolve(ROOT, '..', 'h2-d-pbn');
+/* THE MEASURED TREE IS NAMED. An earlier default pointed this section at a sibling clone that
+ * happened to carry the transport, which meant the live-contract arms graded a tree nobody was
+ * releasing. The default is now the integrated workspace, and the section prints the frontend HEAD
+ * it actually loaded, so the evidence can never again be silent about its subject. */
+const feCandidates = [process.env.PERSONAL_FRONTEND_ROOT, path.resolve(ROOT, '..', 'bm-d-pbn'), path.resolve(ROOT, '..', 'h2-d-pbn')].filter(Boolean);
+const feRoot = feCandidates.find((candidate) => fs.existsSync(path.join(candidate, 'src/services/personalPbnGatewayTransport.js'))) ?? feCandidates[0];
+const feHead = (() => {
+  try {
+    return require('node:child_process').execSync('git rev-parse HEAD', { cwd: feRoot, encoding: 'utf8' }).trim();
+  } catch { return '(unknown)'; }
+})();
+console.log(`NOTE  section 10 measures the frontend tree ${feRoot} at HEAD ${feHead.slice(0, 7)}`);
 let feStatus = 'ran';
 if (!fs.existsSync(path.join(feRoot, 'src/services/personalPbnGatewayTransport.js'))) {
   feStatus = 'blocked';
@@ -789,6 +800,295 @@ if (!fs.existsSync(path.join(feRoot, 'src/services/personalPbnGatewayTransport.j
   const attemptsAfterAll = REGISTRY.tournament_attempts.rows.length + REGISTRY.club_collection_boards.rows.length;
   check('10s the ENTIRE domain-driven lifecycle added zero tournament_attempts / club rows (result-routing isolation, executed)',
     attemptsAfterAll === 0, String(attemptsAfterAll));
+}
+
+// ══ 12. every alternate request shape for a personal table name ═══════════
+/*
+ * Section 5 fires the four verbs on the three EXACT names. That is necessary but not sufficient: a
+ * name-block written as `LIST.includes(table)` is exact-match, and MySQL table names are resolved
+ * case-insensitively on some hosts, so `PERSONAL_BOARDS` is the request an attacker actually sends.
+ * This section enumerates the shapes rather than asserting safety, and it measures the decisive fact —
+ * whether the relay ever ASKED THE VENDOR at all. A refusal that still dispatches upstream is a leak
+ * waiting for the vendor to change its mind, so every shape below must leave `mock.dataLog` unchanged.
+ *
+ * Where the named block does not fire, the deny-by-default allowlist must (403 `table_not_allowed`).
+ * Both answers are recorded, because the honest finding is that the block is exact-match and the
+ * allowlist is the layer that catches the variants — one defence is not two, and the report says so.
+ */
+{
+  const PERSONAL_GATEWAY_REFUSAL_NAME = gatewayModule.PERSONAL_GATEWAY_REFUSAL;
+  const NAME_VARIANTS = [
+    ['exact', 'personal_collections'], ['exact', 'personal_boards'], ['exact', 'personal_board_plays'],
+    ['upper', 'PERSONAL_COLLECTIONS'], ['upper', 'PERSONAL_BOARDS'], ['upper', 'PERSONAL_BOARD_PLAYS'],
+    ['title', 'Personal_Boards'], ['title', 'Personal_Collections'],
+    ['pct-encoded-underscore', 'personal%5Fboards'], ['pct-encoded-underscore', 'personal%5Fcollections'],
+    ['trailing-space', 'personal_boards%20'], ['leading-space', '%20personal_boards'],
+    ['doubled-underscore', 'personal__boards'], ['prefix', 'xpersonal_boards'],
+    ['suffix', 'personal_boardsx'], ['dot-prefix', './personal_boards'],
+    ['trailing-dot', 'personal_boards.'], ['semicolon', 'personal_boards;'],
+    ['sql-comment', 'personal_boards--'], ['backtick', '`personal_boards`'],
+    ['null-byte', 'personal_boards%00'], ['double-encoded', 'personal%255Fboards']
+  ];
+  const VERBS = [['GET', 'read'], ['POST', 'create'], ['PUT', 'update'], ['DELETE', 'delete']];
+  const shapes = [];
+  for (const [kind, name] of NAME_VARIANTS) {
+    for (const [method, verb] of VERBS) {
+      for (const tail of verb === 'create' ? [''] : ['', '/x1']) {
+        const path = `/ncb/data/${verb}/${name}${tail}`;
+        const before = mock.dataLog.length;
+        shapes.push({ kind, method, verb, path, name, before });
+      }
+    }
+  }
+  const outcome = [];
+  for (const shape of shapes) {
+    let status = 0;
+    let payload = {};
+    try {
+      const response = await fetch(`${BASE}${shape.path}`, {
+        method: shape.method,
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-userA' },
+        ...(shape.method === 'GET' || shape.method === 'DELETE' ? {} : { body: JSON.stringify({}) })
+      });
+      status = response.status;
+      payload = await response.json().catch(() => ({}));
+    } catch {
+      status = 0; // the transport refused the request line itself: a refusal, and no upstream call
+    }
+    outcome.push({
+      ...shape,
+      status,
+      error: String(payload?.error ?? ''),
+      upstreamCalls: mock.dataLog.slice(shape.before).filter((row) => /personal/.test(row.pathname)).length,
+      leaked: JSON.stringify(payload).includes('plb_') || JSON.stringify(payload).includes('Kitchen sets')
+    });
+  }
+
+  // 4 verbs x (2 path shapes, 1 for create) = 7 request shapes per name variant
+  check('12a no request shape naming a personal table (4 verbs x both path shapes x 22 name variants) ever returns 2xx',
+    outcome.length === NAME_VARIANTS.length * 7 && outcome.every((row) => row.status < 200 || row.status >= 300),
+    JSON.stringify(outcome.filter((row) => row.status >= 200 && row.status < 300).map((r) => `${r.method} ${r.path}=${r.status}`).slice(0, 3)));
+  check('12b and NONE of them dispatches to the vendor: zero upstream data calls were made for a personal table',
+    outcome.every((row) => row.upstreamCalls === 0),
+    JSON.stringify(outcome.filter((row) => row.upstreamCalls > 0).map((r) => `${r.method} ${r.path}=${r.upstreamCalls}`).slice(0, 4)));
+  check('12c no response body carries a personal row marker (the data never reaches the caller on any shape)',
+    outcome.every((row) => !row.leaked),
+    JSON.stringify(outcome.filter((row) => row.leaked).map((r) => r.path).slice(0, 4)));
+  check('12d the three EXACT names answer the NAMED block on every verb and shape (403 personal_via_gateway_only)',
+    outcome.filter((row) => row.kind === 'exact').every((row) => row.status === 403 && row.error === PERSONAL_GATEWAY_REFUSAL_NAME),
+    JSON.stringify(outcome.filter((row) => row.kind === 'exact' && row.error !== PERSONAL_GATEWAY_REFUSAL_NAME).map((r) => `${r.verb}/${r.path}:${r.error}`).slice(0, 4)));
+  // The precise layer question. A variant that reached the verb logic would answer with a vendor-shaped
+  // failure (502 storage_unavailable, 400 bad_row_id) or 2xx; a pre-dispatch refusal answers 403 from a
+  // name list, or is refused by the transport before Express routes it (null-byte), which is also safe.
+  const variantRows = outcome.filter((row) => row.kind !== 'exact');
+  const variantErrors = [...new Set(variantRows.map((row) => row.error || `no-json:${row.status}`))];
+  check('12e every non-exact variant was stopped BEFORE the vendor: 403 from a name list, a 4xx with no body, or a refused request line — never a routed verb answer, never 5xx, never 2xx',
+    variantRows.every((row) => (row.status === 403 && (row.error === 'table_not_allowed' || row.error === PERSONAL_GATEWAY_REFUSAL_NAME))
+      || (row.status === 0 || (row.status >= 400 && row.status < 500 && row.error === '')) && row.upstreamCalls === 0),
+    JSON.stringify({ errors: variantErrors, offenders: variantRows.filter((row) => row.status >= 500 || row.status < 400).map((r) => `${r.method} ${r.path}=${r.status}`).slice(0, 4) }));
+  const caseShapes = outcome.filter((row) => row.kind === 'upper' || row.kind === 'title');
+  const caseCaughtByBlock = caseShapes.filter((row) => row.error === PERSONAL_GATEWAY_REFUSAL_NAME).length;
+  check('12f case variants are refused outright (403) — the measurement names WHICH list catches them: '
+    + `${caseCaughtByBlock} of ${caseShapes.length} were caught by the exact-match name block, the rest by the deny-by-default allowlist`,
+    caseShapes.every((row) => row.status === 403 && row.upstreamCalls === 0),
+    JSON.stringify([...new Set(caseShapes.map((row) => row.error))]));
+
+  // query smuggling on a personal table: an owner or instance parameter must not change the answer
+  for (const smuggle of ['?owner_user_id=101', '?user_id=101', `?Instance=${encodeURIComponent('other_db')}`, '?key=whatever']) {
+    const before = mock.dataLog.length;
+    const hit = await fetch(`${BASE}/ncb/data/read/personal_boards${smuggle}`, { headers: { Authorization: 'Bearer tok-userA' } });
+    const payload = await hit.json().catch(() => ({}));
+    check(`12g a personal-table read with the smuggled parameter ${smuggle} is still refused pre-dispatch`,
+      (hit.status === 403 && payload.error === PERSONAL_GATEWAY_REFUSAL_NAME) && mock.dataLog.length === before,
+      JSON.stringify({ status: hit.status, error: payload.error, calls: mock.dataLog.length - before }));
+  }
+
+  // the public family, same enumeration (no session at all)
+  const pubShapes = [];
+  for (const name of ['personal_collections', 'PERSONAL_COLLECTIONS', 'personal%5Fboards', 'Personal_Boards']) {
+    const before = mock.dataLog.length;
+    const hit = await fetch(`${BASE}/ncb/public-data/read/${name}?code=x`);
+    pubShapes.push({ name, status: hit.status, error: String((await hit.json().catch(() => ({})))?.error ?? ''), calls: mock.dataLog.length - before });
+  }
+  check('12h the anonymous public family refuses every name shape with 403 and zero upstream calls',
+    pubShapes.every((row) => row.status === 403 && row.calls === 0 && (row.error === PERSONAL_GATEWAY_REFUSAL_NAME || row.error === 'table_not_allowed')),
+    JSON.stringify(pubShapes));
+}
+
+// ══ 13. the 404 is not an existence oracle, for EVERY verb ════════════════
+/*
+ * Arm 3b compares one pair. The claim the privacy review needs is stronger: for every operation that
+ * can touch an object the caller does not own, the answer must be byte-identical to the answer for an
+ * object that does not exist at all — otherwise a scripted probe enumerates which private ids are real
+ * without ever reading one. Compared as (status + exact JSON text), per operation.
+ *
+ * THE PROBE NEEDS A LIVE SUBJECT. Sections 6 and 7 delete the earlier fixtures, so probing an id from
+ * that era would compare two genuine not-founds and pass for the wrong reason. This section therefore
+ * SEEDS its own collection, board and play for user 101, proves 101 can read all three (the positive
+ * control that makes "it exists" a measured fact), and only then asks user 202 the same questions.
+ */
+{
+  const OC = 'plc_oracle';
+  const OB = 'plb_oracle_real';
+  const seeded = await call('POST', '/personal/collections', { token: 'tok-userA', body: { id: OC, name: 'Oracle subject' } });
+  const seededBoards = await call('POST', `/personal/collections/${OC}/boards`, { token: 'tok-userA', body: { boards: [personalBoard(OB, '900', 17)] } });
+  const seededPlay = await call('POST', `/personal/boards/${OB}/plays`, { token: 'tok-userA', body: { id: 'plh_oracle_seed', recorded_hand_id: 'rh-oracle-seed' } });
+  check('13p POSITIVE CONTROL — the oracle subject exists and its owner can read all three rows (without this, every 404 below would be vacuous)',
+    seeded.status === 201 && seededBoards.status === 201 && seededPlay.status === 201
+      && (await call('GET', `/personal/collections/${OC}`, { token: 'tok-userA' })).status === 200
+      && (await call('GET', `/personal/boards/${OB}`, { token: 'tok-userA' })).status === 200
+      && (await call('GET', '/personal/plays?board_id=' + OB, { token: 'tok-userA' })).body?.data?.length === 1,
+    JSON.stringify({ c: seeded.status, b: seededBoards.status, p: seededPlay.status }));
+
+  const PAIRS = [
+    ['GET', '/personal/collections/{id}'],
+    ['GET', '/personal/collections/{id}/boards'],
+    ['POST', '/personal/collections/{id}/boards'],
+    ['PATCH', '/personal/collections/{id}'],
+    ['DELETE', '/personal/collections/{id}'],
+    ['GET', '/personal/boards/{id}'],
+    ['POST', '/personal/boards/{id}/plays'],
+    ['GET', '/personal/plays?board_id={id}']
+  ];
+  const oracle = [];
+  for (const [method, template] of PAIRS) {
+    // A payload the route ACCEPTS on the way to the ownership decision — one that fails shape
+    // validation first would compare two 400s and prove nothing about 404 identity. GET carries none.
+    const body = method === 'POST' && template.endsWith('/boards') ? { boards: [personalBoard('plb_oracle_probe', '901', 19)] }
+      : method === 'POST' ? { id: 'plh_oracle_probe', recorded_hand_id: 'rh-oracle-probe' }
+        : method === 'PATCH' ? { name: 'probe' } : method === 'DELETE' ? { confirm_name: 'Oracle subject' } : undefined;
+    // the real id is one that EXISTS and belongs to 101; the fake one never existed anywhere
+    const realId = template.includes('boards/{id}') || template.includes('plays?board_id') ? OB : OC;
+    const fakeId = template.includes('boards/{id}') || template.includes('plays?board_id') ? 'plb_never_created' : 'plc_never_created';
+    const real = await call(method, template.replace('{id}', realId), { token: 'tok-userB', body });
+    const fake = await call(method, template.replace('{id}', fakeId), { token: 'tok-userB', body });
+    const same = real.status === fake.status && real.text === fake.text;
+    oracle.push({ probe: `${method} ${template}`, realStatus: real.status, fakeStatus: fake.status, identical: same, realBody: real.text.slice(0, 70) });
+  }
+  // OBJECT-addressed probes must answer 404 identically. The HISTORY probe is a LIST scoped by id, and
+  // its correct answer is the caller's own empty set — 200 with [], never 404 and never the owner's row.
+  // Asserting 404 there would grade a list endpoint as if it were a lookup.
+  const objectProbes = oracle.filter((row) => !row.probe.includes('plays?board_id'));
+  const historyProbes = oracle.filter((row) => row.probe.includes('plays?board_id'));
+  check('13a every cross-user OBJECT operation (7 routes: read/list-boards/import/rename/delete/board-read/play-write) on a LIVE foreign object answers 404 byte-identically to the same operation on a never-existing id',
+    objectProbes.length === 7 && objectProbes.every((row) => row.identical && row.realStatus === 404 && row.fakeStatus === 404),
+    JSON.stringify(objectProbes.filter((row) => !row.identical || row.realStatus !== 404).slice(0, 3)));
+  check('13a2 the history LIST scoped to a foreign board answers 200 with an EMPTY set (the caller\'s own history), never the owner\'s play and never a 404 that would confirm the board exists',
+    historyProbes.length === 1 && historyProbes[0].identical && historyProbes[0].realStatus === 200
+      && historyProbes.every((row) => row.realBody.includes('"data":[]')),
+    JSON.stringify(historyProbes));
+  check('13b the refusal body names nothing about the object (no owner id, no stored name, no count)',
+    oracle.every((row) => !/101|Oracle|plc_|plb_|owner_user_id/.test(row.realBody)),
+    JSON.stringify([...new Set(oracle.map((row) => row.realBody))].slice(0, 2)));
+  check('13e the probe wrote NOTHING: the foreign user cannot mint a board, a play or a rename anywhere in the vendor',
+    !REGISTRY.personal_boards.rows.some((r) => ['plb_oracle_probe'].includes(r.id))
+      && !REGISTRY.personal_board_plays.rows.some((r) => r.id === 'plh_oracle_probe')
+      && REGISTRY.personal_collections.rows.find((r) => r.id === OC)?.name === 'Oracle subject',
+    JSON.stringify({ boards: REGISTRY.personal_boards.rows.filter((r) => r.id === 'plb_oracle_probe').length, plays: REGISTRY.personal_board_plays.rows.filter((r) => r.id === 'plh_oracle_probe').length }));
+
+  // a malformed id is refused without dispatch (400) and the body carries no vendor detail
+  const malformed = await call('GET', '/personal/collections/not%20an%20id', { token: 'tok-userB' });
+  check('13c a malformed id is refused without dispatch (400) and the body carries no vendor detail',
+    malformed.status === 400 && !JSON.stringify(malformed.body).includes('ncb'), JSON.stringify(malformed.body).slice(0, 140));
+  // the store consulted the vendor owner-scoped even for the probe, proving the 404 came from an
+  // owner-filtered read rather than from an unfiltered read plus a post-check
+  const upstreamProbe = mock.dataLog.filter((row) => row.pathname === '/data/read/personal_collections' && row.search.includes('plc_never_created'));
+  check('13d the probe read was issued OWNER-SCOPED upstream (owner_user_id=202 in the vendor query, never 101) — the 404 is the storage answer, not a post-filter',
+    upstreamProbe.length >= 1 && upstreamProbe.every((row) => row.search.includes('owner_user_id=202') && !row.search.includes('owner_user_id=101')),
+    JSON.stringify(upstreamProbe.slice(0, 2).map((r) => r.search.slice(0, 90))));
+
+  // tidy the seeded subject so later sections' row counts keep their meaning
+  await call('DELETE', `/personal/collections/${OC}`, { token: 'tok-userA', body: { confirm_name: 'Oracle subject' } });
+}
+
+// ══ 14. identity cannot arrive in a header, a cookie, or a query ══════════
+{
+  const attempts = [];
+  const headerShapes = [
+    { 'X-User-Id': '101' }, { 'X-Owner-User-Id': '101' }, { 'X-BridgeMind-User': '101' },
+    { 'X-Forwarded-User': '101' }, { 'X-Account-Id': '101' }
+  ];
+  for (const headers of headerShapes) {
+    const response = await fetch(`${BASE}/personal/collections`, { headers: { Authorization: 'Bearer tok-userB', ...headers } });
+    const payload = await response.json().catch(() => ({}));
+    attempts.push({ header: Object.keys(headers)[0], ids: (payload.data ?? []).map((row) => row.owner_user_id) });
+  }
+  check('14a no identity-bearing header changes whose library is listed (user B never sees 101\'s rows)',
+    attempts.length === 5 && attempts.every((row) => row.ids.every((id) => id === '202')),
+    JSON.stringify(attempts.slice(0, 2)));
+  const cookieSwap = await fetch(`${BASE}/personal/collections`, { headers: { Authorization: 'Bearer tok-userB', Cookie: `bridgemind_session=tok-userA` } });
+  const cookiePayload = await cookieSwap.json().catch(() => ({}));
+  check('14b a cookie carrying ANOTHER user\'s token does not win over the bearer (the relay has one identity source, and it is not request-sprayed)',
+    (cookiePayload.data ?? []).every((row) => row.owner_user_id === '202'), JSON.stringify((cookiePayload.data ?? []).map((r) => r.owner_user_id)));
+  const doubleAuth = await fetch(`${BASE}/personal/collections`, { headers: { Authorization: 'Bearer tok-userA, tok-userB' } });
+  const doublePayload = await doubleAuth.json().catch(() => ({}));
+  check('14c a malformed multi-value Authorization is refused, never parsed as the first token',
+    doubleAuth.status === 401 || doubleAuth.status === 400, JSON.stringify(doublePayload).slice(0, 140));
+  const queryIdentity = await call('GET', '/personal/collections?owner_user_id=101', { token: 'tok-userB' });
+  check('14d a query-supplied owner on a route that takes NO query parameters is refused before dispatch (400), not silently ignored',
+    queryIdentity.status === 400 && queryIdentity.body.error === 'client_identity_refused', JSON.stringify(queryIdentity.body).slice(0, 140));
+  const queryIdentityOnList = await call('GET', '/personal/plays?owner_user_id=101&collection_id=nope', { token: 'tok-userB' });
+  check('14e and on the one route that DOES read query parameters, an owner field is still refused (the allow-list is per-operation, not global)',
+    queryIdentityOnList.status === 400 && queryIdentityOnList.body.error === 'client_identity_refused', JSON.stringify(queryIdentityOnList.body).slice(0, 140));
+  const bodyOnGet = await call('DELETE', `/personal/collections/${COLL}`, { token: 'tok-userB', body: { confirm_name: 'Kitchen sets', owner_user_id: '101' } });
+  check('14f a body identity field on a mutating verb is refused too (no door where the field vocabulary is silent)',
+    bodyOnGet.status === 400 && bodyOnGet.body.error === 'client_identity_refused', JSON.stringify(bodyOnGet.body).slice(0, 160));
+  // the mount ordering, measured on the live express stack rather than by reading a comment
+  const stack = app._router?.stack ?? app.router?.stack ?? [];
+  const layerOf = (router) => stack.findIndex((layer) => layer.handle === router);
+  const personalIndex = layerOf(personalMount.router);
+  const ncbIndex = layerOf(bridge.ncbMount.router);
+  check('14g the personal router is registered BEFORE the generic relay on the live express stack (measured layer order, not a source comment)',
+    personalIndex >= 0 && ncbIndex >= 0 && personalIndex < ncbIndex, `personal=${personalIndex} ncb=${ncbIndex} stack=${stack.length}`);
+}
+
+// ══ 15. the one attack the exact-match block cannot see ═══════════════════
+/*
+ * `PERSONAL_TABLES.includes(table)` and `NEVER_THROUGH_THE_GATEWAY.includes(t)` are exact-match. So
+ * the deployment variable is the door: an operator (or a copy-pasted .env) that writes
+ * `NCB_TABLE_ALLOWLIST=PERSONAL_BOARDS` gets that name PAST the blocklist filter, and the request
+ * `GET /ncb/data/read/PERSONAL_BOARDS` then matches `tables.includes('PERSONAL_BOARDS')` — the relay
+ * dispatches the name upstream, where a vendor with case-insensitive table resolution
+ * (`lower_case_table_names=1`, the default on Windows and common on shared MySQL hosting) serves the
+ * REAL private table on the service bearer, with no owner filter and no session-derived identity.
+ * MySQL identifiers are case-insensitive in that configuration, so this is a read of somebody else's
+ * private library, reached with the table name written in a different case.
+ *
+ * Measured, not asserted: 15a asks whether the built allow-list still contains the mixed-case name,
+ * and 15b asks whether the live relay dispatches it upstream at all. If the block is normalised both
+ * must be closed; if it is exact-match, 15a is the proof and the fix belongs in the gateway.
+ */
+{
+  const PERSONAL_TABLES_LIKE = gatewayModule.PERSONAL_TABLES;
+  const reopenedMixedCase = gatewayModule.buildNcbGateway({
+    env: { ...process.env, NCB_TABLE_ALLOWLIST: 'PERSONAL_BOARDS,personal_collections,recorded_hands' },
+    authenticate: async () => ({ kind: 'ok' })
+  });
+  const built = reopenedMixedCase._internals.tables ?? [];
+  check('15a NO case variant of a personal table survives parseTables into the built allow-list (the blocklist filter is case-insensitive, so NCB_TABLE_ALLOWLIST cannot re-open the door)',
+    !built.some((name) => PERSONAL_TABLES_LIKE.includes(String(name).toLowerCase())),
+    JSON.stringify(built.filter((name) => /personal/i.test(name))));
+
+  // and the live relay's own answer for the mixed-case name, on a valid session
+  const before = mock.dataLog.length;
+  const mixed = await fetch(`${BASE}/ncb/data/read/PERSONAL_BOARDS`, { headers: { Authorization: 'Bearer tok-userA' } });
+  const mixedPayload = await mixed.json().catch(() => ({}));
+  const dispatched = mock.dataLog.slice(before).filter((row) => /personal/i.test(row.pathname));
+  check('15b the live relay refuses a mixed-case personal table name with the NAMED block (403) and dispatches it NOWHERE upstream',
+    mixed.status === 403 && mixedPayload.error === gatewayModule.PERSONAL_GATEWAY_REFUSAL && dispatched.length === 0,
+    JSON.stringify({ status: mixed.status, error: mixedPayload.error, dispatched: dispatched.map((r) => r.pathname) }));
+
+  const pubMixed = await fetch(`${BASE}/ncb/public-data/read/PERSONAL_BOARDS?code=x`);
+  const pubMixedPayload = await pubMixed.json().catch(() => ({}));
+  check('15c and the anonymous public family refuses the mixed-case name with the same NAMED block, never a generic table_not_allowed',
+    pubMixed.status === 403 && pubMixedPayload.error === gatewayModule.PERSONAL_GATEWAY_REFUSAL,
+    JSON.stringify({ status: pubMixed.status, error: pubMixedPayload.error }));
+
+  const encoded = await fetch(`${BASE}/ncb/data/read/personal%5Fboards`, { headers: { Authorization: 'Bearer tok-userA' } });
+  const encodedPayload = await encoded.json().catch(() => ({}));
+  check('15d a percent-encoded underscore (personal%5Fboards), which Express decodes into the real name, is refused by the NAMED block',
+    encoded.status === 403 && encodedPayload.error === gatewayModule.PERSONAL_GATEWAY_REFUSAL,
+    JSON.stringify({ status: encoded.status, error: encodedPayload.error }));
 }
 
 // ══ 11. nothing leaks ════════════════════════════════════════════════════
