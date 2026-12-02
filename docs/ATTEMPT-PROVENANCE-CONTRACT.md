@@ -24,6 +24,22 @@ must not re-implement the decision inline; it must call `attemptLibrary`, direct
 `attemptLibrary` or the `source` stamping, the club-isolation regression re-appears — that is the
 B↔C hazard agent G recorded (`bm-b-tourn` had zero club awareness at head `1858-1870`).
 
+MEASURED AT h3, AND SHARPER THAN THAT NOTE: published Greta main `0eef1de` contains **no
+`attemptLibrary` at all** (`git grep -n "export function attemptLibrary" 0eef1de` → no match, while
+`c18bcb3` → `src/services/tournamentRecording.js:606`). The whole definer, the `source` stamping and
+the recovery path exist ONLY on `h2/club-fe`. So this is not a "keep my version on conflict" case —
+taking main's `tournamentRecording.js`/`App.jsx`/`attemptRecovery.js` deletes the guard outright and
+silently restores the defect. B must merge FROM `c18bcb3`, never overwrite it, and the integrator
+must re-run `verifyClubRecoveryProvenanceE2E.mjs` and `verifyClubPublishingLifecycle.mjs` after the
+merge, not before.
+
+The definer is FOUR-VALUED (`none | club | tournament | unknown`), verified verbatim at
+`c18bcb3:src/services/tournamentRecording.js:606-612`. `unknown` is the load-bearing fail-safe: a
+source-less block is the exact shape of both a legacy tournament row and a row the pre-fix club
+defect misfiled, so it must refuse rather than default. A TWO-VALUED copy of this function anywhere
+(including one arriving on a tournaments branch cut before the fix) is stale — the four-valued one
+wins.
+
 ## 2. `attemptLibrary()` semantics (post-fix, 2026-12-02)
 
 Input: `{ board }` where `board.tournament` is a tournament metadata block (session link on a
