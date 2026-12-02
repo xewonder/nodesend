@@ -210,6 +210,18 @@ for (const plant of PLANTS) {
   fs.writeFileSync(abs, original);
   const restored = sha(fs.readFileSync(abs)) === sha(original);
   const gitClean = execFileSync('git', ['status', '--porcelain', '--', plant.file], { cwd: ROOT, encoding: 'utf8' }).trim() === '';
+  // GATE THE NEXT PLANT ON THIS ONE'S RESTORE. P4 and P6 both mutate personalAuthorization.js, and P5 and
+  // P7 both mutate personalNcbStore.js, so every anchor after the first on a shared file is matched
+  // against bytes a previous plant wrote and put back. If that put-back drifted by a byte, the next
+  // anchor misses and the plant goes inert while the rest of the run still prints CONCLUSIVE. So a
+  // failed restore STOPS the run instead of continuing on a corrupted baseline.
+  if (!restored || !gitClean) {
+    say(`PLANT ${plant.id}  ${ok ? 'CONCLUSIVE' : 'INCONCLUSIVE'}  ${plant.file}  "${plant.label}"`);
+    say(`ABORT  restore drift after ${plant.id}: identical-to-pre-plant=${restored} git-clean=${gitClean} — refusing to run the remaining plants on bytes a previous plant did not put back`);
+    console.log(`\nPLANT-RESULTS: ABORTED after ${conclusive + 1}/${PLANTS.length} — restoration drift detected on ${plant.file}. Nothing further in this run is trustworthy.`);
+    process.exitCode = 1;
+    process.exit(1);
+  }
   const ok = hit.length === plant.expect.length && restored && gitClean;
   if (ok) conclusive += 1; else inconclusive += 1;
   say(`PLANT ${plant.id}  ${ok ? 'CONCLUSIVE' : 'INCONCLUSIVE'}  ${plant.file}  "${plant.label}"`);
