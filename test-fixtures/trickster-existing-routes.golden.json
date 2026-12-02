@@ -1,0 +1,77 @@
+{
+  "capturedFrom": "origin/main f162df1 (before capability routes)",
+  "golden": {
+    "GET /trickster/bid/health": {
+      "status": 200,
+      "body": "{\"status\":\"ok\"}",
+      "contentType": "application/json; charset=utf-8",
+      "allow": null,
+      "upstreamPath": "/health",
+      "upstreamMethod": "GET"
+    },
+    "GET /trickster/play/health": {
+      "status": 200,
+      "body": "{\"status\":\"ok\"}",
+      "contentType": "application/json; charset=utf-8",
+      "allow": null,
+      "upstreamPath": "/health",
+      "upstreamMethod": "GET"
+    },
+    "POST /trickster/bid/suggest-bid": {
+      "status": 200,
+      "body": "{\"bid\":\"3C\"}",
+      "contentType": "application/json; charset=utf-8",
+      "allow": null,
+      "upstreamPath": "/suggest-bid",
+      "upstreamMethod": "POST"
+    },
+    "POST /trickster/play/suggest-card": {
+      "status": 200,
+      "body": "{\"suit\":1,\"rank\":13}",
+      "contentType": "application/json; charset=utf-8",
+      "allow": null,
+      "upstreamPath": "/suggest-card",
+      "upstreamMethod": "POST"
+    },
+    "bid:suggest upstream 400": {
+      "status": 400,
+      "body": "{\"error\":\"Vulnerable value Both is invalid.\",\"upstreamStatus\":400}",
+      "contentType": "application/json; charset=utf-8",
+      "allow": null,
+      "upstreamPath": "/suggest-bid",
+      "upstreamMethod": "POST"
+    },
+    "bid:suggest wide shape": {
+      "status": 502,
+      "body": "{\"error\":\"trickster_unexpected_shape\"}",
+      "contentType": "application/json; charset=utf-8",
+      "allow": null,
+      "upstreamPath": "/suggest-bid",
+      "upstreamMethod": "POST"
+    },
+    "play:suggest wide shape": {
+      "status": 502,
+      "body": "{\"error\":\"trickster_unexpected_shape\"}",
+      "contentType": "application/json; charset=utf-8",
+      "allow": null,
+      "upstreamPath": "/suggest-card",
+      "upstreamMethod": "POST"
+    },
+    "bid:suggest leaking 500": {
+      "status": 500,
+      "body": "{\"error\":\"trickster_upstream_500\",\"upstreamStatus\":500}",
+      "contentType": "application/json; charset=utf-8",
+      "allow": null,
+      "upstreamPath": "/suggest-bid",
+      "upstreamMethod": "POST"
+    },
+    "bid:suggest HTML": {
+      "status": 502,
+      "body": "{\"error\":\"trickster_invalid_response\"}",
+      "contentType": "application/json; charset=utf-8",
+      "allow": null,
+      "upstreamPath": "/suggest-bid",
+      "upstreamMethod": "POST"
+    }
+  }
+}

@@ -400,9 +400,23 @@ check('12. existing AI, quota, session and relay behaviour is unchanged',
   && typeof bridge.bridgemindQuotaEndpoint === 'undefined'
   && typeof bridge.sanitizeQuotaDecision === 'undefined'
   && typeof bridge.quotaServiceState === 'undefined'
-  && Object.keys(bridge.TRICKSTER_RESPONSE_SHAPES).join() === 'bid:health,play:health,bid:suggest,play:suggest'
+  && Object.keys(bridge.TRICKSTER_RESPONSE_SHAPES).join() === 'bid:health,play:health,bid:suggest,play:suggest,bid:bidding-options,play:bidding-capabilities'
+  && bridge.TRICKSTER_RESPONSE_SHAPES['bid:health'].join() === 'status'
+  && bridge.TRICKSTER_RESPONSE_SHAPES['bid:suggest'].join() === 'bid'
+  && bridge.TRICKSTER_RESPONSE_SHAPES['play:suggest'].join() === 'suit,rank'
   && !/requireApiKey[\s\S]{0,80}proxyTrickster/.test(sourceOfTruth)
-  && (sourceOfTruth.match(/app\.(get|post)\("\/trickster\//g) || []).length === 6,
+  // UPDATED 2026-12-02, disclosed: this pin counted the six get/post registrations that existed
+  // when the gateway was health + suggest only. The authenticated read-only CAPABILITY relay
+  // (verify-capability-relay.mjs) registered GET /trickster/bid/bidding-options and
+  // GET /trickster/play/bidding-capabilities plus a 405 guard for POST/PUT/PATCH/DELETE on each;
+  // the two GETs and the two POST guards are the four extra matches, so 6 -> 10. The pin is
+  // re-aimed at the bigger surface rather than dropped: it still fails if a trickster route
+  // appears here without being registered, tested and named. The four routes this gate covers are
+  // proven byte-identical to the pre-capability baseline by
+  // test-fixtures/trickster-existing-routes.golden.json, compared in the sibling gate's G section.
+  && (sourceOfTruth.match(/app\.(get|post)\("\/trickster\//g) || []).length === 10
+  && Object.keys(bridge.TRICKSTER_CAPABILITY_ROUTES).join() === '/trickster/bid/bidding-options,/trickster/play/bidding-capabilities'
+  && bridge.TRICKSTER_ROUTE_COUNT === 6, // 4 health/suggest + 2 capability reads
   JSON.stringify({ ai: aiNoSession.status, quotaConfig: quotaConfigNoSession.status, quota: quotaNoKey.status, pub: publicKey.status, missing: missing.status }));
 
 // ── 12b: Trickster billing is unchanged ───────────────────────────────────
