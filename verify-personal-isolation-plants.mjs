@@ -168,10 +168,12 @@ for (const plant of PLANTS) {
     continue;
   }
   fs.writeFileSync(abs, originalText.replace(anchor, mutant));
-  // CONFIRM THE MUTATION IS THE BYTES ON DISK before spending a gate run on it. A write that landed on
-  // the wrong path, or a replace that produced the same text, would otherwise look like a green plant.
+  // CONFIRM THE MUTATION IS THE BYTES ON DISK before spending a gate run on it. Compared against the
+  // intended text, NOT against "the anchor is gone": a mutant that keeps the anchor as a prefix (P6 adds
+  // a line after it) would fail a contains-check while being perfectly applied.
+  const intended = originalText.replace(anchor, mutant);
   const onDisk = fs.readFileSync(abs, 'utf8');
-  const landed = onDisk.includes(mutant) && !onDisk.includes(anchor);
+  const landed = onDisk === intended;
   if (!landed) {
     fs.writeFileSync(abs, original);
     say(`PLANT ${plant.id}  MUTATION-NOT-LANDED  ${plant.file} — the mutant text is not the bytes on disk; plant not run`);
