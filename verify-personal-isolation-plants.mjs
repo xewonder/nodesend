@@ -132,13 +132,37 @@ function gateRun() {
   const out = `${run.stdout || ''}${run.stderr || ''}`;
   const verdict = /RESULTS: (\d+)\/(\d+)/.exec(out);
   const failed = [...out.matchAll(/^ {2}FAILED: ([^\s]+)/gm)].map((m) => m[1]);
-  return { verdict: verdict ? `${verdict[1]}/${verdict[2]}` : '(NO VERDICT TOKEN)', failed, out };
+  // the whole failure line, id + assertion detail, so a red can be triaged from this log alone
+  const failedDetail = [...out.matchAll(/^ {2}FAILED: (.+)$/gm)].map((m) => m[1].trim().slice(0, 300));
+  return { verdict: verdict ? `${verdict[1]}/${verdict[2]}` : '(NO VERDICT TOKEN)', failed, failedDetail, out };
+}
+
+// PRECONDITION: every plant target must be at its committed bytes before anything is measured. A run
+// started while a target file is half-edited produces a baseline red that no arm owns — it reads either
+// as a phantom leak or, one edit later, as a passing suite, and only the working-tree state tells them
+// apart. This happened in this workstream: two runs on the SAME HEAD printed 115/116 and then 116/116,
+// and the difference was an uncommitted edit, not the product.
+let uncommitted = [];
+for (const file of [...new Set(PLANTS.map((p) => p.file))]) {
+  try { execFileSync('git', ['diff', '--quiet', '--', file], { cwd: ROOT }); }
+  catch { uncommitted.push(file); }
+}
+void dirty;
+say(`PRECONDITION  git diff --quiet for every plant target: ${uncommitted.length === 0 ? 'ALL COMMITTED' : `UNCOMMITTED=[${uncommitted.join(', ')}]`}`);
+if (uncommitted.length) {
+  console.log(`\nPLANT-RESULTS: REFUSED — ${uncommitted.length} plant target(s) differ from HEAD (${uncommitted.join(', ')}). A baseline measured against a half-written file cannot certify any plant, so nothing was mutated. Commit or restore, then re-run.`);
+  process.exitCode = 1;
+  process.exit(1);
 }
 
 // baseline: the gate must be green BEFORE any file is touched, or nothing below means anything
 const baseline = gateRun();
-const baselineGreen = baseline.verdict !== '(NO VERDICT TOKEN)' && !/FAILED/.test(baseline.verdict) && baseline.failed.length === 0;
+const baselineGreen = baseline.verdict !== '(NO VERDICT TOKEN)' && baseline.failed.length === 0;
 say(`BASELINE  unmutated gate: ${baseline.verdict}  failedArms=${baseline.failed.length}  ${baselineGreen ? 'GREEN' : 'NOT GREEN — PLANT EVIDENCE INVALID'}`);
+// NAME EVERY BASELINE FAILURE, id and assertion detail. A tally alone cannot be triaged: "1 failed"
+// without the identity is exactly the state where a red caused by a bad assertion gets mistaken for a
+// red caused by the product, which is the mistake this whole harness exists to prevent.
+if (!baselineGreen) for (const row of baseline.failedDetail) say(`BASELINE-RED  ${row}`);
 
 const touched = new Map();
 let conclusive = 0;
@@ -206,6 +230,7 @@ for (const [file, bytes] of touched) {
 const porcelain = execFileSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8' }).trim();
 const after = gateRun();
 console.log(`AFTER-RESTORE  gate: ${after.verdict}  failedArms=${after.failed.length}`);
+if (after.failed.length) for (const row of after.failedDetail) console.log(`AFTER-RESTORE-RED  ${row}`);
 console.log(`AFTER-RESTORE  git status --porcelain for the whole workspace: ${porcelain === '' ? '(empty — no residue)' : porcelain.split(/\r?\n/).join(' | ')}`);
 
 const green = after.verdict !== '(NO VERDICT TOKEN)' && after.failed.length === 0;
