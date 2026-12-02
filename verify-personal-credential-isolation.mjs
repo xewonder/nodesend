@@ -140,15 +140,20 @@ if (!variant) {
   for (const v of VARIANTS) {
     console.log(`\n########## VARIANT ${v} ##########`);
     let out = '';
+    let childExit = 0;
+    // `execFileSync` THROWS on a non-zero child, so the status is recovered from the error and then
+    // ENFORCED below: clean variant exits 0, a variant with red arms exits 1. Without that check the
+    // exit status is an untested second story about the same run, and anything trusting it (an `&&`
+    // chain, a CI step) gets a false green from a file that used to `process.exit(0)` unconditionally.
     try {
       out = execFileSync(process.execPath, [fileURLToPath(import.meta.url), `--variant=${v}`,
         `--k1=${pem(k1)}`, `--k2=${pem(k2)}`, `--k1pub=${pub(k1)}`, `--k2pub=${pub(k2)}`, `--k3pub=${pub(k3)}`],
         { encoding: 'utf8', maxBuffer: 1e8 });
-    } catch (e) { out = String(e.stdout || '') + String(e.stderr || ''); }
+    } catch (e) { out = String(e.stdout || '') + String(e.stderr || ''); childExit = typeof e.status === 'number' ? e.status : -1; }
     process.stdout.write(out);
     const red = [...out.matchAll(/^FAIL\s+\[\w+\]\s+([A-Za-z0-9]+)/gm)].map((m) => m[1]);
     const sum = /----- variant=(\w+): (\d+)\/(\d+) passed/.exec(out);
-    rows.push({ v, red, sum });
+    rows.push({ v, red, sum, childExit });
   }
   console.log('\n===== PLANT ENFORCEMENT (a plant that leaves an arm green means that arm proves nothing) =====');
   let bad = 0;
@@ -156,9 +161,11 @@ if (!variant) {
     const want = EXPECTED_RED[r.v];
     const unexpected = r.red.filter((a) => !want.includes(a));
     const missing = want.filter((a) => !r.red.includes(a));
-    const ok = r.sum !== null && unexpected.length === 0 && missing.length === 0;
+    const statusHonest = want.length === 0 ? r.childExit === 0 : r.childExit === 1;
+    const ok = r.sum !== null && unexpected.length === 0 && missing.length === 0 && statusHonest;
     if (!ok) bad += 1;
     console.log(`${ok ? 'PASS' : 'FAIL'}  [parent] ${r.v}: ${r.sum ? `${r.sum[2]}/${r.sum[3]} green` : 'NO SUMMARY LINE — the child never finished'}` +
+      `  child exit=${r.childExit}${statusHonest ? '' : ' (DISAGREES with the content verdict)'}` +
       `${missing.length ? `  PLANT SURVIVED, arms quiet: ${missing.join(',')}` : ''}` +
       `${unexpected.length ? `  arms red but NOT predicted: ${unexpected.join(',')}` : ''}`);
   }
@@ -175,7 +182,9 @@ if (!variant) {
     realLog(`FAIL  [${variant}] PC0-CRASH [${e?.message ?? e}]`);
     realLog(String(e?.stack ?? '').split('\n').slice(0, 7).join('\n'));
     realLog(`----- variant=${variant}: 0/1 passed`);
-    process.exit(0);
+    // A crash is a failure, not a completed run. Exiting 0 here reported a dead child as a green
+    // variant to anything reading the status.
+    process.exit(1);
   });
 }
 
@@ -628,5 +637,7 @@ realLog(`----- variant=${variant}: ${results.length - failed.length}/${results.l
 if (failed.length) realLog(`FAILED: ${failed.map((f) => f.id).join(' | ')}`);
 globalThis.fetch = realFetch;
 server.close();
-process.exit(0);
+// Exit status must agree with the verdict — same correction as in verify-guard-caller-row.mjs. An
+// unconditional exit(0) makes this file lie to any runner that trusts the status rather than the log.
+process.exit(failed.length ? 1 : 0);
 }
