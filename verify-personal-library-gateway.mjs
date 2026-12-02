@@ -367,8 +367,35 @@ let playRowSeen = null;
   const missing = await call('GET', '/personal/collections/plc_never-existed', { token: 'tok-userB' });
   check('3a another user READING a private collection is refused server-side with 404',
     foreign.status === 404 && foreign.body.error === 'personal_not_found_or_not_yours', JSON.stringify(foreign.body).slice(0, 160));
-  check('3b and the refusal is byte-identical to the not-found answer — no existence oracle',
+  check('3b the two answers are IDENTICAL to each other on this pair (the equality axis only — a uniform change of the shared answer cannot redden this arm, so 3b2 owns the value axis)',
     missing.status === foreign.status && missing.text === foreign.text, `${missing.status}/${foreign.status}`);
+  // THE ORACLE UNDER THE MEASURED PRODUCTION REGIME. In 3b/3b2 the vendor honours the owner filter, so a
+  // foreign row never reaches the store and those arms grade the route only. `1b3759b` measured that
+  // this vendor does NOT guarantee isolation, so the load-bearing case is the one where the vendor
+  // HANDS the foreign row over and the store's own re-assertion is the last defence: there, "not yours"
+  // and "does not exist" must still be the same bytes, or the re-assertion layer itself becomes the
+  // enumerator. Plant P7 removes that re-assertion and this arm reddens while 3b/3b2 stay green.
+  mock.ignoreFilters = 'personal_collections';
+  const fForeign = await call('GET', `/personal/collections/${COLL}`, { token: 'tok-userB' });
+  const fMissing = await call('GET', '/personal/collections/plc_never-existed', { token: 'tok-userB' });
+  mock.ignoreFilters = null;
+  check('3b3 with the vendor filter DROPPED (the measured shared_readwrite regime), a foreign id and a never-existing id are still answered with the SAME not-found 404 bytes — the store re-assertion must not become the oracle',
+    fForeign.status === 404 && fMissing.status === 404 && fForeign.text === fMissing.text
+      && fForeign.body.error === 'personal_not_found_or_not_yours'
+      && !JSON.stringify(fForeign.body).includes(COLL),
+    JSON.stringify({ foreign: [fForeign.status, fForeign.body.error], leaked: JSON.stringify(fForeign.body).includes(COLL) }));
+  // THE VALUE AXIS, named separately from 3b because the two are different defects. 3b says "the two
+  // answers are the same"; a build that answers BOTH with a distinct "this exists and belongs to someone
+  // else" satisfies 3b while still telling the prober that the private-id space is worth enumerating, and
+  // escapes a plain status check only by accident. So this arm requires the SHARED answer to BE the
+  // not-found answer: 404, the not-found code, and the same bytes. Plant P4 reddens it.
+  check('3b2 the shared answer IS the not-found answer for both a foreign id and a never-existing id (404 + personal_not_found_or_not_yours + identical bytes) — an existence oracle in either direction reddens this',
+    foreign.status === 404 && missing.status === 404
+      && foreign.body.error === 'personal_not_found_or_not_yours'
+      && missing.body.error === 'personal_not_found_or_not_yours'
+      && !/exists|another account|belongs to|is not yours/i.test(missing.text)
+      && missing.text === foreign.text,
+    JSON.stringify({ foreign: [foreign.status, foreign.body.error], missing: [missing.status, missing.body.error] }));
   const foreignBoards = await call('GET', `/personal/collections/${COLL}/boards`, { token: 'tok-userB' });
   check('3c READING the board list of a private collection: refused', foreignBoards.status === 404 && !JSON.stringify(foreignBoards.body).includes('plb_b7'), JSON.stringify(foreignBoards.body).slice(0, 160));
   const foreignBoard = await call('GET', '/personal/boards/plb_b7', { token: 'tok-userB' });

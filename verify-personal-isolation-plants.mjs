@@ -1,0 +1,211 @@
+'use strict';
+
+/*
+ * PERSONAL-LIBRARY ISOLATION — NEGATIVE-CONTROL PLANT RUNNER (AGENT D, h3)
+ *
+ * A green gate is only evidence if it can go red. `verify-personal-library-gateway.mjs` answers
+ * 114/114, so every refusal it reports could in principle be an artifact of the mock. This runner
+ * settles that by MUTATING THE SHIPPED SOURCE, re-running the SAME gate as a child process, and
+ * requiring the NAMED arms to fail. Then it restores the original BYTES and proves restoration two
+ * ways: the SHA-256 of every touched file must equal the pre-plant digest, and `git status` must be
+ * empty for those paths.
+ *
+ * Each plant is the exact defect the corresponding arm exists to catch, so a plant that leaves the
+ * gate green is reported as PLANT-INCONCLUSIVE rather than quietly dropped — an arm that cannot fail
+ * is not evidence, and this cycle has already paid for shipping one of those.
+ *
+ *   node verify-personal-isolation-plants.mjs
+ *
+ * Nothing here touches a live system: no NCB call of any kind, no DDL, no RLS, no migration, no
+ * deploy. The gate it spawns is loopback-only against a loopback mock vendor.
+ */
+
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+
+const require = createRequire(import.meta.url);
+const { execFileSync, spawnSync } = require('node:child_process');
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const GATE = path.join(ROOT, 'verify-personal-library-gateway.mjs');
+const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+
+const PLANTS = [
+  {
+    id: 'P1',
+    file: 'ncb/gateway.js',
+    label: 'the generic relay\'s personal name-block stops folding case (the pre-fix exact-match form)',
+    anchor: `      if (isBlockedName(PERSONAL_TABLES, table)) {
+        event('ncb_gateway_personal_table_refused'`,
+    mutant: `      if (PERSONAL_TABLES.includes(table)) {
+        event('ncb_gateway_personal_table_refused'`,
+    expect: ['15b'],
+    why: 'arm 15b is the mixed-case request; without the fold it answers table_not_allowed instead of the named block'
+  },
+  {
+    id: 'P2',
+    file: 'ncb/gateway.js',
+    label: 'the anonymous public-data family stops folding case for the personal names',
+    anchor: `    if (isBlockedName(PERSONAL_TABLES, table)) {
+      event('ncb_gateway_public_personal_table_refused'`,
+    mutant: `    if (PERSONAL_TABLES.includes(table)) {
+      event('ncb_gateway_public_personal_table_refused'`,
+    expect: ['15c'],
+    why: 'arm 15c is the no-session path; it must name the personal block, not a generic allowlist miss'
+  },
+  {
+    id: 'P3',
+    file: 'ncb/gateway.js',
+    label: 'parseTables stops folding the ENTRY case (NCB_TABLE_ALLOWLIST=PERSONAL_BOARDS re-lists a blocked name)',
+    // The first version of this plant folded `blocked` instead of the entry, which is inert: every
+    // blocked constant is already lowercase. The load-bearing half is `String(t).trim().toLowerCase()`
+    // on the configured entry, so that is what gets reverted here.
+    anchor: '.filter((t) => !blocked.includes(String(t).trim().toLowerCase()));',
+    mutant: '.filter((t) => !blocked.includes(t));',
+    expect: ['15a'],
+    why: 'arm 15a asks whether a mixed-case blocked name survives into the built allow-list; the un-folded entry lets it through, and the vendor may then resolve it case-insensitively'
+  },
+  {
+    id: 'P4',
+    file: 'personal/personalAuthorization.js',
+    label: 'the 404 becomes a distinct 403 that says "belongs to another account" (an existence oracle)',
+    anchor: `  return res.status(404).json({ error: 'personal_not_found_or_not_yours', detail: 'no such object for this session' });`,
+    mutant: `  return res.status(403).json({ error: 'personal_not_yours', detail: 'this object exists and belongs to another account' });`,
+    // 3b is deliberately NOT expected to redden: it asserts that two answers are IDENTICAL to each
+    // other, and a uniform change keeps them identical — an equality arm cannot catch a uniform change.
+    // The arms that own this defect are 3a (the observed status), 3b2 (the shared answer must BE the
+    // not-found answer) and 13a (the per-verb matrix). The differential form, which is what 3b exists to
+    // catch, is planted separately as P7.
+    expect: ['3a', '3b2', '13a', '10m'],
+    why: 'the cross-user arms compare a foreign id against a never-existing id; a distinct answer is exactly the leak they forbid'
+  },
+  {
+    // THE ORACLE FORM THAT 3b CANNOT SEE, planted as the differential it was built for: the last defence
+    // (the store treating a foreign row as a non-event) is removed, so under the measured regime where
+    // the vendor hands the row over, user B gets user A's collection while a never-existing id still
+    // gets 404. That is a real existence oracle AND a real leak, and only 3b3 can see it.
+    id: 'P7',
+    file: 'personal/personalNcbStore.js',
+    label: 'the store stops treating a foreign row as a non-event, so a vendor-side filter drop becomes readable',
+    anchor: `    const row = found.rows?.[0] ?? null;
+    if (row && eq(row[OWNER]) !== eq(ownerId)) return null; // re-assert; foreign row is a non-event
+    return row;`,
+    mutant: `    const row = found.rows?.[0] ?? null;
+    return row;`,
+    expect: ['3b3'],
+    why: 'arm 3b3 asks the question under the regime 1b3759b measured (vendor filter dropped); without the re-assertion the foreign read answers 200 with another account\'s row'
+  },
+  {
+    id: 'P5',
+    file: 'personal/personalNcbStore.js',
+    label: 'the store stops re-asserting the owner on listCollections (defense below the route)',
+    anchor: `    const found = await rowsOrRefusal(T.collections, \`\${ownerFilter(ownerId)}&sort=\${CC.createdAt}&order=asc&limit=\${READ_LIMIT}\`);
+    if (found.refusal) return { unavailable: true, reason: found.refusal };
+    return found.rows.filter((row) => eq(row[OWNER]) === eq(ownerId));`,
+    mutant: `    const found = await rowsOrRefusal(T.collections, \`\${ownerFilter(ownerId)}&sort=\${CC.createdAt}&order=asc&limit=\${READ_LIMIT}\`);
+    if (found.refusal) return { unavailable: true, reason: found.refusal };
+    return found.rows;`,
+    expect: ['8b'],
+    why: 'arm 8b drops the vendor-side owner filter, which is the measured production failure mode; the re-assertion is the only thing that still refuses'
+  },
+  {
+    id: 'P6',
+    file: 'personal/personalAuthorization.js',
+    label: 'the per-operation field allow-list stops refusing identity fields (they are ignored instead)',
+    anchor: `  const spec = PERSONAL_BODY_FIELDS[op];
+  if (!spec) return { status: 400, body: { error: 'unknown_operation' } };`,
+    mutant: `  const spec = PERSONAL_BODY_FIELDS[op];
+  if (!spec) return { status: 400, body: { error: 'unknown_operation' } };
+  if (spec) return null;`,
+    expect: ['4d', '4e', '14d', '14f'],
+    why: 'the identity-smuggling arms assert a NAMED refusal; silently ignoring the field is the weaker behaviour they exist to catch'
+  }
+];
+
+const results = [];
+function say(line) { console.log(line); results.push(line); }
+
+function gateRun() {
+  const run = spawnSync(process.execPath, [GATE], { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const out = `${run.stdout || ''}${run.stderr || ''}`;
+  const verdict = /RESULTS: (\d+)\/(\d+)/.exec(out);
+  const failed = [...out.matchAll(/^ {2}FAILED: ([^\s]+)/gm)].map((m) => m[1]);
+  return { verdict: verdict ? `${verdict[1]}/${verdict[2]}` : '(NO VERDICT TOKEN)', failed, out };
+}
+
+// baseline: the gate must be green BEFORE any file is touched, or nothing below means anything
+const baseline = gateRun();
+const baselineGreen = baseline.verdict !== '(NO VERDICT TOKEN)' && !/FAILED/.test(baseline.verdict) && baseline.failed.length === 0;
+say(`BASELINE  unmutated gate: ${baseline.verdict}  failedArms=${baseline.failed.length}  ${baselineGreen ? 'GREEN' : 'NOT GREEN — PLANT EVIDENCE INVALID'}`);
+
+const touched = new Map();
+let conclusive = 0;
+let inconclusive = 0;
+
+for (const plant of PLANTS) {
+  const abs = path.join(ROOT, plant.file);
+  if (!touched.has(plant.file)) touched.set(plant.file, fs.readFileSync(abs));
+  const original = touched.get(plant.file);
+  const originalText = original.toString('utf8');
+  // THE SAME END-OF-LINE FORM IS USED FOR THE COUNT AND THE REPLACE. Git warned that this working copy
+  // is checked out with CRLF; anchors written with \n would count zero and every plant would be
+  // skipped-while-looking-fine, which is the inert-plant failure this cycle already paid for once.
+  const eol = originalText.includes('\r\n') ? '\r\n' : '\n';
+  const anchor = plant.anchor.split('\n').join(eol);
+  const mutant = plant.mutant.split('\n').join(eol);
+  const occurrences = originalText.split(anchor).length - 1;
+  // PRINT THE HIT COUNT AND THE FILE'S REAL EOL. `ncb/gateway.js` is 100% CRLF in this checkout while
+  // `personal/*.js` are LF, so a plant whose anchor does not match would otherwise be reported as a
+  // clean run. Zero hits means the mutation never landed and the plant proves NOTHING — it is printed as
+  // INERT, never credited as a pass.
+  console.log(`ANCHOR ${plant.id} ${plant.file} hits=${occurrences} eol=${eol === '\r\n' ? 'CRLF' : 'LF'} fileBytes=${original.length} expected=1`);
+  results.push(`ANCHOR ${plant.id} hits=${occurrences}`);
+  if (occurrences !== 1) {
+    say(`PLANT ${plant.id}  INERT-ANCHOR  anchor occurs ${occurrences}x in ${plant.file} (needs exactly 1, eol=${eol === '\r\n' ? 'CRLF' : 'LF'}) — ${plant.label}`);
+    inconclusive += 1;
+    continue;
+  }
+  fs.writeFileSync(abs, originalText.replace(anchor, mutant));
+  // CONFIRM THE MUTATION IS THE BYTES ON DISK before spending a gate run on it. A write that landed on
+  // the wrong path, or a replace that produced the same text, would otherwise look like a green plant.
+  const onDisk = fs.readFileSync(abs, 'utf8');
+  const landed = onDisk.includes(mutant) && !onDisk.includes(anchor);
+  if (!landed) {
+    fs.writeFileSync(abs, original);
+    say(`PLANT ${plant.id}  MUTATION-NOT-LANDED  ${plant.file} — the mutant text is not the bytes on disk; plant not run`);
+    inconclusive += 1;
+    continue;
+  }
+  const run = gateRun();
+  const hit = plant.expect.filter((arm) => run.failed.includes(arm));
+  const missed = plant.expect.filter((arm) => !run.failed.includes(arm));
+  // restore from the captured bytes, never from a re-write of the source
+  fs.writeFileSync(abs, original);
+  const restored = sha(fs.readFileSync(abs)) === sha(original);
+  const gitClean = execFileSync('git', ['status', '--porcelain', '--', plant.file], { cwd: ROOT, encoding: 'utf8' }).trim() === '';
+  const ok = hit.length === plant.expect.length && restored && gitClean;
+  if (ok) conclusive += 1; else inconclusive += 1;
+  say(`PLANT ${plant.id}  ${ok ? 'CONCLUSIVE' : 'INCONCLUSIVE'}  ${plant.file}  "${plant.label}"`);
+  say(`        gate=${run.verdict}  expectedRed=[${plant.expect.join(', ')}]  observedRed=[${hit.join(', ') || 'NONE'}]  stillGreen=[${missed.join(', ') || '-'}]`);
+  say(`        ${plant.why}`);
+  say(`        restored-bytes=${restored ? 'TRUE' : 'FALSE'} sha=${sha(original)}  git-clean=${gitClean ? 'TRUE' : 'FALSE'}`);
+}
+
+// restoration proof: every touched file back to its recorded digest, then the gate green again
+let allRestored = true;
+for (const [file, bytes] of touched) {
+  const now = fs.readFileSync(path.join(ROOT, file));
+  const same = now.equals(bytes);
+  if (!same) allRestored = false;
+  console.log(`RESTORE  ${file}  identical-to-pre-plant=${same ? 'TRUE' : 'FALSE'}  sha256[0:16]=${sha(now)}`);
+}
+const porcelain = execFileSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8' }).trim();
+const after = gateRun();
+console.log(`AFTER-RESTORE  gate: ${after.verdict}  failedArms=${after.failed.length}`);
+console.log(`AFTER-RESTORE  git status --porcelain for the whole workspace: ${porcelain === '' ? '(empty — no residue)' : porcelain.split(/\r?\n/).join(' | ')}`);
+
+const green = after.verdict !== '(NO VERDICT TOKEN)' && after.failed.length === 0;
+console.log(`\nPLANT-RESULTS: ${conclusive}/${PLANTS.length} plants conclusive, ${inconclusive} inconclusive; restoration ${allRestored && green ? 'PROVEN (bytes identical AND gate green)' : 'NOT PROVEN'}; post-restore gate ${after.verdict}`);
+process.exitCode = (allRestored && green && inconclusive === 0) ? 0 : 1;
