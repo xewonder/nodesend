@@ -127,6 +127,82 @@ const PLANTS = [
 const results = [];
 function say(line) { console.log(line); results.push(line); }
 
+/*
+ * SELF-ATTRIBUTION AND PREFLIGHT, printed before anything is touched.
+ *
+ * Two failure classes this harness has already produced: a module that throws at load and leaves a
+ * 486-byte log nobody can attribute to a commit, and a plant whose anchor silently matches nothing so
+ * the run reports CONCLUSIVE for bytes it never mutated. Both are closed here rather than downstream:
+ * the header (gate, repo, branch, full 40-hex HEAD, timestamp, porcelain count) prints first, so every
+ * log names its tree even when the run dies immediately; and PREFLIGHT validates every plant anchor
+ * against the COMMITTED blob, for every file, BEFORE a single byte is written. A missing or ambiguous
+ * anchor — or a dangling reference that survives a partial cleanup — surfaces here as a refusal.
+ */
+const git = (args) => {
+  try { return execFileSync('git', ['-C', ROOT, ...args], { encoding: 'utf8' }).trim(); } catch { return ''; }
+};
+const HEAD_SHA = git(['rev-parse', 'HEAD']);
+const BRANCH = git(['rev-parse', '--abbrev-ref', 'HEAD']);
+const PORCELAIN = git(['status', '--porcelain']).split('\n').filter((l) => l.trim() !== '');
+console.log('===== RUN HEADER (self-attribution) =====');
+console.log(`gate:        verify-personal-isolation-plants.mjs`);
+console.log(`repo:        ${ROOT}`);
+console.log(`branch:      ${BRANCH}`);
+console.log(`HEAD:        ${HEAD_SHA}`);
+console.log(`timestamp:   ${new Date().toISOString()}`);
+console.log(`git status --porcelain lines: ${PORCELAIN.length}${PORCELAIN.length ? ' -> ' + PORCELAIN.slice(0, 6).join(' | ') : ' (clean tree)'}`);
+console.log('encoding:    UTF-8, no BOM');
+console.log(`plants:      ${PLANTS.length} (${PLANTS.map((p) => p.id).join(',')}) targeting ${[...new Set(PLANTS.map((p) => p.file))].join(', ')}`);
+console.log('===== PREFLIGHT (no file has been touched yet) =====');
+
+let preflightFailures = 0;
+for (const plant of PLANTS) {
+  // NOT trimmed: `git show` ends with a newline, and trimming it makes the blob permanently unequal to
+  // the worktree (85,573 vs 85,574 bytes), so every plant would fail preflight on a clean tree.
+  const blob = (() => {
+    try { return execFileSync('git', ['-C', ROOT, 'show', `HEAD:${plant.file}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }); }
+    catch { return ''; }
+  })();
+  if (!blob) {
+    console.log(`PREFLIGHT ${plant.id} FAIL  HEAD:${plant.file} unreadable — the plant targets a path git cannot resolve`);
+    preflightFailures += 1;
+    continue;
+  }
+  const eol = blob.includes('\r\n') ? '\r\n' : '\n';
+  const anchor = plant.anchor.split('\n').join(eol);
+  const hits = blob.split(anchor).length - 1;
+  const mutantAlreadyThere = blob.includes(plant.mutant.split('\n').join(eol));
+  // The run mutates the WORKING tree, so HEAD is only authoritative if the two agree. They must be
+  // compared AFTER EOL normalisation: this checkout has core.autocrlf=true, so a file can be clean in
+  // `git status` while its worktree bytes are CRLF and its blob is LF — a literal comparison reports
+  // every plant as unanchored on a perfectly clean tree (measured: 7/7 FAIL with porcelain=0 on the
+  // targets). The materialisation EOL is printed because it is the plant's real input.
+  const abs = path.join(ROOT, plant.file);
+  const worktreeText = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : null;
+  const worktreeMatchesHead = worktreeText !== null && worktreeText.replace(/\r\n/g, '\n') === blob.replace(/\r\n/g, '\n');
+  const wtEol = worktreeText === null ? 'ABSENT' : (worktreeText.includes('\r\n') ? 'CRLF' : 'LF');
+  const okAnchor = hits === 1 && !mutantAlreadyThere && worktreeMatchesHead;
+  if (!okAnchor) preflightFailures += 1;
+  const wtAnchor = plant.anchor.split('\n').join(wtEol === 'CRLF' ? '\r\n' : '\n');
+  const wtHits = worktreeText === null ? -1 : worktreeText.split(wtAnchor).length - 1;
+  console.log(`PREFLIGHT ${plant.id} ${okAnchor ? 'OK' : 'FAIL'}  ${plant.file} blobEol=${eol === '\r\n' ? 'CRLF' : 'LF'} worktreeEol=${wtEol} blobBytes=${Buffer.byteLength(blob, 'utf8')} anchorHitsInBlob=${hits} anchorHitsInWorktree=${wtHits} expected=1 mutantAlreadyPresent=${mutantAlreadyThere} worktreeMatchesHead=${worktreeMatchesHead}`);
+}
+if (preflightFailures) {
+  console.log(`\nPLANT-RESULTS: REFUSED — ${preflightFailures} plant anchor(s) did not validate against the committed blobs. No file was mutated; nothing in this run should be read as evidence.`);
+  process.exitCode = 1;
+  process.exit(1);
+}
+console.log(`PREFLIGHT  all ${PLANTS.length} anchors validated against HEAD; safe to mutate and restore`);
+
+// LOAD SMOKE CHECK: `--smoke` proves the module imports, resolves its header, and every anchor is live,
+// then stops before any mutation. A dangling reference left by a partial cleanup therefore surfaces as a
+// failed smoke run in seconds instead of a short log that looks like a silent pass.
+if (process.argv.includes('--smoke')) {
+  console.log(`SMOKE  module loaded, HEAD=${HEAD_SHA.slice(0, 12)}, ${PLANTS.length}/${PLANTS.length} anchors valid — exiting before any mutation`);
+  process.exitCode = 0;
+  process.exit(0);
+}
+
 function gateRun() {
   const run = spawnSync(process.execPath, [GATE], { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   const out = `${run.stdout || ''}${run.stderr || ''}`;
