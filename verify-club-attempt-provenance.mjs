@@ -21,6 +21,20 @@
  * No live NCB: the store is an in-memory rig with the same read-back discipline as production's.
  * Exit 0 only when every arm passes; each refusal NAME is asserted verbatim.
  *
+ * H5..H10 (added at the h3 re-integration) pin the properties the CLUB side owes the recovery path,
+ * measured rather than asserted:
+ *   H5  absent and ownerless collections answer byte-identically, so a corrupt row is never
+ *       distinguished from a missing one;
+ *   H6  a foreign club's refusal names its reason without carrying any foreign identity;
+ *   H7  an archived set of ANOTHER club is never reported as archived to an outsider — the
+ *       retirement state of a rival club's content is not observable;
+ *   H8  archive revokes PLAY for everyone, including the owning club's admin and a Super Admin,
+ *       while leaving their LIST intact — the archive-to-publish authorization;
+ *   H9  the measured residual: the attempts relay is an existence oracle over TOURNAMENTS today
+ *       (404 absent vs 403 private-foreign), and neither answer speaks club vocabulary;
+ *   H10 the closed set of refusal pairs both doors can emit, so an unlisted new refusal — the
+ *       usual shape of an accidentally-added oracle — reddens this gate.
+ *
  *   node verify-club-attempt-provenance.mjs
  */
 import express from 'express';
@@ -28,6 +42,12 @@ import assert from 'node:assert';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { createTournamentRouter } = require('./tournaments/tournamentAuthorization.js');
+// The club door is exercised at its sanctioned seam: `authorizeClubOperation` is documented in
+// clubs/clubAuthorization.js as "THE AUTHORITY DECISION — pure, no I/O. The router calls it after
+// resolving the session and the membership; a test calls it directly with a fake identity and no
+// database." Resolving session/membership from the STORE is what verify-clubs-gateway.mjs §24
+// already measures over real HTTP (311 arms), so this gate does not re-rig it a second time.
+const { authorizeClubOperation } = require('./clubs/clubAuthorization.js');
 
 const results = [];
 const check = (name, fn) => {
@@ -43,6 +63,9 @@ const store = {
   async tournamentScope(id) {
     if (String(id) === '77') return { id: '77', ownerId: PLAYER, clubId: null, name: 'Mine', visibility: 'private', status: 'published', boardCount: 1 };
     if (String(id) === '9') return { id: '9', ownerId: 'someone-else', clubId: null, name: 'Stranger', visibility: 'public', status: 'published', boardCount: 1 };
+    // 55 exists but is PRIVATE and foreign. H9 needs it to tell an existence refusal apart from an
+    // ownership refusal instead of guessing from the status code alone.
+    if (String(id) === '55') return { id: '55', ownerId: 'someone-else', clubId: null, name: 'Hidden', visibility: 'private', status: 'published', boardCount: 1 };
     return null;
   },
   async readMembership() { return { status: null, clubId: null }; },
@@ -123,6 +146,121 @@ async function main() {
     assert.strictEqual(lying.status, 400);
     assert.strictEqual(lying.body.error, 'client_identity_refused');
     assert.strictEqual(store.attempts.length, 1);
+  });
+
+  // ── H5..H10: what the CLUB door owes the recovery path (added at the h3 re-integration) ──
+  // Every refusal this gate can produce, collected so H10 closes the set instead of sampling it.
+  const doorAnswers = [];
+  const note = (label, r) => { doorAnswers.push({ label, key: `${r.status}:${r.status < 300 ? 'accepted' : r.body?.error}` }); return r; };
+  [miss, miss2, board, collide, lying].forEach((r, i) => note(['H1', 'H1b', 'H2', 'H3', 'H4'][i], r));
+
+  // The club authority, at its documented pure seam. Fixtures: a plain member of club A, an admin
+  // of club A, and a Super Admin, each addressing collection ids through `ownerClubId` as the
+  // ROUTER resolves it — from the STORE row, never from the request.
+  const member = { id: PLAYER, role: 'member' };
+  const inA = { clubId: 'A', role: 'member' };
+  const adminA = { clubId: 'A', role: 'club_admin' };
+  const clubCall = (over) => authorizeClubOperation({
+    op: 'startClubBoard', session: member, membership: inA, targetClubStatus: 'active', ...over
+  });
+
+  // H5 — absent and ownerless are ONE answer. A row that exists but names no owning club is a
+  // storage defect; distinguishing it from a plain miss would hand a caller a data-integrity oracle
+  // over another club's collections, so the route collapses both into 404 `collection_not_found`.
+  const absent = clubCall({ ownerClubId: null, collectionStatus: null });
+  const ownerless = clubCall({ ownerClubId: '', collectionStatus: 'published' });
+  check('H5. club door: an absent collection and an ownerless one answer BYTE-IDENTICALLY (404 collection_not_found), so a corrupt row is never distinguishable from a missing one', () => {
+    assert.strictEqual(absent.status, 404);
+    assert.strictEqual(absent.body.error, 'collection_not_found');
+    assert.deepStrictEqual({ status: ownerless.status, body: ownerless.body },
+      { status: absent.status, body: absent.body },
+      `ownerless=${JSON.stringify(ownerless)} absent=${JSON.stringify(absent)}`);
+  });
+
+  // H6 — the foreign refusal is honest about its REASON and silent about its SUBJECT. Naming the
+  // reason is required ("another club" must never be reported as "not published yet"); carrying the
+  // owning club's id or name would be a disclosure. Both halves are asserted on the raw bytes.
+  const foreign = clubCall({ ownerClubId: 'B', collectionStatus: 'published' });
+  check('H6. club door: a foreign collection is refused by its own name (other_club_board) and its bytes carry no foreign identity — no owner club id, no collection title', () => {
+    assert.strictEqual(foreign.status, 403);
+    assert.strictEqual(foreign.body.error, 'other_club_board');
+    const wire = JSON.stringify(foreign.body);
+    assert.ok(!wire.includes('"B"') && !/\bclubId\b|\bcollectionId\b|\bownerClubId\b/i.test(wire),
+      `refusal leaks an identifier: ${wire}`);
+    assert.ok(!/archived|published|draft/i.test(wire),
+      `refusal discloses the collection's lifecycle state: ${wire}`);
+    assert.ok(!('clubId' in foreign.body) && !('ownerClubId' in foreign.body) && !('collectionId' in foreign.body),
+      `refusal carries an identifier field: ${wire}`);
+  });
+
+  // H7 — no archive-state oracle across clubs. `other_club_board` is answered BEFORE the status
+  // check, so an outsider cannot learn that a rival club retired a set. This is the arm that makes
+  // the archive lifecycle safe to publish without leaking club activity.
+  const foreignArchived = clubCall({ ownerClubId: 'B', collectionStatus: 'archived' });
+  check('H7. club door: an ARCHIVED set of ANOTHER club is answered other_club_board, never collection_archived — the ownership test runs before the status test, so retirement is not observable across clubs', () => {
+    assert.deepStrictEqual({ status: foreignArchived.status, error: foreignArchived.body.error },
+      { status: 403, error: 'other_club_board' }, JSON.stringify(foreignArchived));
+    assert.notStrictEqual(foreignArchived.body.error, 'collection_archived');
+    assert.ok(!JSON.stringify(foreignArchived.body).toLowerCase().includes('archived'));
+  });
+
+  // H8 — archive-to-publish authorization, preserved. Archive is a STATE, not a deletion: the owning
+  // club's admin keeps the read that lets them list and restore, and loses only the two grants that
+  // a publish decision is supposed to hold — putting a deal into play, and publishing. A Super Admin
+  // gets no play grant either, which is what stops retirement being bypassable from the top.
+  const listArchivedAdmin = authorizeClubOperation({ op: 'listCollectionBoards', session: member, membership: adminA, targetClubStatus: 'active', ownerClubId: 'A', collectionStatus: 'archived' });
+  const playArchivedAdmin = authorizeClubOperation({ op: 'startClubBoard', session: member, membership: adminA, targetClubStatus: 'active', ownerClubId: 'A', collectionStatus: 'archived' });
+  const playArchivedSuper = authorizeClubOperation({ op: 'startClubBoard', session: member, membership: adminA, targetClubStatus: 'active', ownerClubId: 'A', collectionStatus: 'archived', storeSuperAdmin: true });
+  const playArchivedMember = clubCall({ ownerClubId: 'A', collectionStatus: 'archived' });
+  const playPublishedAdmin = authorizeClubOperation({ op: 'startClubBoard', session: member, membership: adminA, targetClubStatus: 'active', ownerClubId: 'A', collectionStatus: 'published' });
+  check('H8. club door: archive revokes PLAY for member, owning admin and Super Admin alike while keeping the admin LIST, so retirement is not bypassable from above and restore stays lossless', () => {
+    assert.strictEqual(listArchivedAdmin.allow, true, JSON.stringify(listArchivedAdmin));
+    for (const [who, d] of [['member', playArchivedMember], ['owning admin', playArchivedAdmin], ['super admin', playArchivedSuper]]) {
+      assert.strictEqual(d.status, 403, `${who}: ${JSON.stringify(d)}`);
+      assert.strictEqual(d.body.error, 'collection_archived', `${who}: ${JSON.stringify(d)}`);
+    }
+    assert.strictEqual(playPublishedAdmin.allow, true, 'a published set must still be playable — the archive arm would pass if play were dead outright');
+  });
+
+  // H9 — THE MEASURED RESIDUAL. On the attempts relay, an id that names no tournament is 404
+  // tournament_not_found while a private foreign tournament is 403 owner_only: two different answers,
+  // so the published relay distinguishes "does not exist" from "exists, not yours". Recorded as a
+  // fact with the same discipline as H3, because it is a property of Agent B's surface, not C's, and
+  // a change to it must show up here as a RED arm rather than as a silent behaviour shift. What IS
+  // asserted as a requirement is the narrower club property: neither answer may speak club
+  // vocabulary, because a provenance-aware refusal must come from the contract ask, not by accident.
+  const hidden = note('H9a', await post('/tournaments/55/attempts', { board_number: '1', original_seat: 'North', recorded_hand_id: '910' }));
+  const rowsBefore9 = store.attempts.length;
+  check('H9. RESIDUAL (measured, Agent B surface): the attempts relay distinguishes an absent tournament (404 tournament_not_found) from a private foreign one (403 owner_only), so it is an existence oracle over tournaments today — while neither answer, nor the absent-club-id answer, ever names a club', () => {
+    assert.strictEqual(hidden.status, 403, `private foreign set: ${JSON.stringify(hidden)}`);
+    assert.strictEqual(hidden.body.error, 'owner_only', JSON.stringify(hidden.body));
+    assert.strictEqual(miss2.body.error, 'tournament_not_found', JSON.stringify(miss2.body));
+    assert.strictEqual(store.attempts.length, rowsBefore9, 'the ownership refusal must write nothing');
+    for (const r of [miss, miss2, board, hidden]) {
+      assert.ok(!/club|collection/i.test(JSON.stringify(r.body)), `an id-dependent refusal spoke club vocabulary: ${JSON.stringify(r.body)}`);
+    }
+    // The one body that does use the word "club" is the closed-field refusal, and it is CONSTANT
+    // copy — identical whatever id was sent — so it cannot be the discriminating answer:
+    assert.strictEqual(lying.body.detail, 'Ownership, club scope and visibility are derived from the session and from storage by this route; unexpected or identity-bearing fields in the request (body.source) are refused rather than ignored.');
+  });
+
+  // H10 — the closed set. Every door answer this gate can produce must be one of the published
+  // refusal pairs (or the one accepted write). An arm added here is cheap; a NEW refusal name on
+  // either relay is what an accidentally-added oracle looks like from the outside, and it reddens.
+  const ALLOWED_DOOR_ANSWERS = [
+    '200:accepted', '201:accepted',
+    '400:bad_request', '400:client_identity_refused', '400:invalid_board_number',
+    '400:invalid_original_seat', '400:invalid_recorded_hand_id', '400:unknown_operation',
+    '401:authentication_required', '403:owner_only', '403:not_tournament_owner',
+    '404:tournament_not_found', '404:board_not_found'
+  ];
+  check('H10. closed set: every answer these probes produced is a published refusal pair (or the one accepted write) — a new name means a new oracle and reddens this arm', () => {
+    const seen = [...new Set(doorAnswers.map((d) => d.key))].sort();
+    const unexpected = seen.filter((k) => !ALLOWED_DOOR_ANSWERS.includes(k));
+    assert.deepStrictEqual(unexpected, [], `unlisted door answers: ${unexpected.join(', ')} (seen: ${seen.join(', ')})`);
+    assert.ok(!seen.some((k) => /club|collection/i.test(k)), `a club-shaped refusal name appeared: ${seen.join(', ')}`);
+    // The set must not be vacuous either: if no probe produced a refusal, this arm measured nothing.
+    assert.ok(seen.length >= 4, `only ${seen.length} distinct door answers were observed: ${seen.join(', ')}`);
   });
 
   server.close();
