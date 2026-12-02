@@ -186,5 +186,7 @@ Every property above is an **executed arm** in `verify-tournaments-integration.m
 (`V1`, `V1b`, `V2`–`V7`, `V8`, `V9`, `V10`, `A1`–`A3`, `A12`, `A13`) or in the independent
 `verify-club-attempt-provenance.mjs` (`H3`, `H4`, `H9`, `H10`), driven through a real mounted router and a
 real HTTP request against an in-memory vendor model — **no live NCB, no DDL, no RLS change, no schema
-change**. Each new arm was shown able to fail by a byte-restored plant (`P1`–`P7`); see
-`C:\Users\denis\Github\reports\h3-b-ns\FINAL-REPORT.md` for counts, log paths and plant results.
+change**. Each new arm was shown able to fail by a byte-restored plant (`P1`–`P7`, harness and per-plant
+gate output kept in the cycle's local-only run report directory, which by standing owner order is not
+tracked here); the arm and plant identifiers above are the durable references, and every claim in this file
+is reproducible from the tracked gates alone with `node verify-tournaments-integration.mjs`.
