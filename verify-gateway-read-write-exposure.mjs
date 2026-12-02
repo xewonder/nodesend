@@ -17,6 +17,14 @@
  *   [EXEC] runs the shipped relay and asserts what actually happened to the row.
  *   [CTRL] a control that exists to make the other arms falsifiable, not decorative.
  *   [SRC]  reads shipped source for a property this harness cannot execute.
+ *
+ * STATUS SINCE R5 SHIPPED. This file was written to PROVE the hole existed, and it did: 41/41 at
+ * `12b1095`, with arms phrased "B CAN read/update A's row". `guardCallerRow` now ships, so those arms
+ * assert the closed state under the same ids and the file is the regression guard for the fix rather
+ * than the report of the defect. The list-read exposure is NOT closed and its arm is unchanged — an
+ * id-less scan is still cross-account, and that needs the vendor-side policy, not a per-row check.
+ * Detectability of every inverted arm is carried by `verify-guard-caller-row.mjs` variant `absent`,
+ * which compiles the guard out of the shipped source in memory and reddens exactly these properties.
  */
 import http from 'node:http';
 import path from 'node:path';
@@ -280,22 +288,39 @@ for (const table of Object.keys(OWNER_COLUMN)) {
 
   check(`T-${table} [EXEC] B's unfiltered list read returns A's rows (no relay owner filter on read)`,
     sawForeignList === true, `status=${listRead.status} rows=${listRows.length} sawA=${sawForeignList}`);
-  check(`T-${table} [EXEC] B can read A's row by id through the relay`,
-    sawForeignById === true, `status=${byId.status} returned=${byIdRows.length}`);
-  check(`T-${table} [EXEC] B can UPDATE A's row by id; the row really changed at the vendor`,
-    rowChanged === true, `status=${upd.status} note=${rowAfter?.note}`);
-  check(`T-${table} [EXEC] an OWNERLESS row is writable by any session — no relay check exists to fail closed on it`,
-    orphanTaken === true, `status=${updOrphan.status} taken=${orphanTaken}`);
+  // ── ARMS INVERTED BY R5 SHIPPING (disclosed old → new, same arm ids so the logs stay comparable) ──
+  // These four read "…can…" / "is writable" / "forwards verbatim" at 12b1095, where they documented the
+  // hole: all 41 passed because the relay performed no row-level check on read/update/create. `guardCallerRow`
+  // now ships, so the exposure is gone and the same measurements must assert the CLOSED state — an
+  // expectation set to the shipped behaviour, not a weakened one. Every one of these properties is
+  // RE-MEASURED as still detectable by `verify-guard-caller-row.mjs`, which compiles the guard OUT of
+  // the shipped source in memory and reddens exactly these arms (variant `absent`, 14/22); a mutant that
+  // any gate can still catch is not a relaxed assertion.
+  //
+  // The list-read arm above is deliberately UNCHANGED, because it is still true: an id-less scan is
+  // cross-account today and closing it needs the vendor-side policy (RLS), not a per-row check.
+  check(`T-${table} [EXEC] CLOSED by R5: B cannot read A's row by id through the relay, and no row comes back`,
+    sawForeignById === false && byId.status === 404, `status=${byId.status} returned=${byIdRows.length}`);
+  check(`T-${table} [EXEC] CLOSED by R5: B's UPDATE of A's row by id is refused and the vendor row is unchanged`,
+    rowChanged === false && upd.status === 403, `status=${upd.status} note=${rowAfter?.note}`);
+  check(`T-${table} [EXEC] CLOSED by R5: an OWNERLESS row is not writable by a non-owner — the relay fails closed on it`,
+    orphanTaken === false && updOrphan.status === 403, `status=${updOrphan.status} taken=${orphanTaken}`);
 
-  // A caller-supplied owner in a CREATE body: what did the RELAY forward? The vendor stamps the session
-  // id, so this measures whether an owner value can even reach the insert.
+  // A caller-supplied owner in a CREATE body: what did the RELAY forward?
+  // NOTE ON THE FAKE: this file's vendor stamps the session id on create. That is exactly why the
+  // proposal's "strip user_id from a forwarded create" measured harmless here and is NOT shipped —
+  // against a vendor that takes the body at face value (as ncb/gateway.js documents, and as the shipped
+  // call sites in the frontend imply by writing user_id themselves) stripping would leave the new row
+  // ownerless and lock its own owner out of UPDATE/DELETE. The relay therefore ASSIGNS the sealed caller
+  // instead of deleting the field, and `verify-guard-caller-row.mjs` proves both halves offline against a
+  // NON-stamping fake (variants `shipped` 22/22 and `strip` 19/22, where the create-ownership arms redden).
   seed();
   const cre = await call('POST', `/ncb/data/create/${table}`, { token: tokB, body: { note: 'c', user_id: 'user-aaaa' } });
   const fwd = upstream.creates[upstream.creates.length - 1];
   // The relay answers a successful create as 200, not the vendor's 201 — asserted on the forwarded
   // payload and the session identity, which are the two facts that matter here.
-  check(`T-${table} [EXEC] create forwards the body verbatim, so a caller-supplied user_id IS sent upstream (vendor stamping is NOT TESTED offline)`,
-    (cre.status === 200 || cre.status === 201) && String(fwd?.body?.user_id ?? '') === 'user-aaaa' && String(fwd?.sessionUser) === 'user-bbbb',
+  check(`T-${table} [EXEC] CLOSED by R5: create never forwards a caller-chosen owner — the forwarded owner is the sealed caller`,
+    (cre.status === 200 || cre.status === 201) && String(fwd?.body?.user_id ?? '') === 'user-bbbb' && String(fwd?.sessionUser) === 'user-bbbb',
     `status=${cre.status} body.user_id=${fwd?.body?.user_id} session=${fwd?.sessionUser}`);
 
   summary.push({ table, sawForeignList, sawForeignById, rowChanged, orphanTaken });
@@ -322,7 +347,7 @@ for (const table of Object.keys(OWNER_COLUMN)) {
     });
   }
   const clean = probes.every((p) => !p.leakedList && !p.leakedById && !p.rowChanged);
-  check('P1 [CTRL] plant: with the vendor declared `private`, EVERY exposure arm goes quiet — so the arms measure isolation, not expectation',
+  check('P1 [CTRL] plant: with the vendor declared `private`, every leak goes quiet INCLUDING the list scan — so the fake really has two modes, and the list exposure the T-arms still report is the VENDOR\'s, not a reading artefact',
     clean === true, JSON.stringify(probes.filter((p) => p.leakedList || p.leakedById || p.rowChanged)));
   vendorPrivate = false;
 }
@@ -356,24 +381,50 @@ for (const table of Object.keys(OWNER_COLUMN)) {
 
 /* ---------------------------------------------------------------------------------------------
  * S1 — what the shipped source does and does not check, stated so the EXEC arms above have an owner.
+ *
+ * REWRITTEN WHEN R5 SHIPPED (disclosed). S1 used to read "every row-level verb check is on DELETE only —
+ * there is no read/update owner comparison to extend, so P6 must add one". That assertion is now the
+ * OPPOSITE of the shipped state, and — worse — the old regex only matched the literal
+ * `verbName === '…'` spelling, so it would have gone on reporting "delete only" happily while the new
+ * check used `[...].includes(verbName)`. An arm that cannot see the thing it polices is not an arm. The
+ * verb set below is resolved through BOTH spellings, and the arm asserts the coverage that now exists.
  * ------------------------------------------------------------------------------------------ */
 {
   const fs = require('node:fs');
   const gw = fs.readFileSync(path.join(ROOT, 'ncb', 'gateway.js'), 'utf8');
-  const verbRowChecks = [...gw.matchAll(/verbName === '(read|create|update|delete)'/g)].map((m) => m[1]);
-  check('S1 [SRC] every row-level verb check in the shipped gateway is on DELETE only — there is no read/update owner comparison to extend, so P6 must add one',
-    verbRowChecks.length > 0 && verbRowChecks.every((v) => v === 'delete'),
-    `verb checks: ${[...new Set(verbRowChecks)].join(',')}`);
-  check('S2 [SRC] guardCallerDelete exists and derives the caller from the sealed handle, not from the request',
-    /async function guardCallerDelete/.test(gw) && /resolved\?\.session\?\.userId/.test(gw));
-  check('S3 [SRC] it fails closed when the owner column is empty, which is the rule the read/update extension must inherit',
+  const VERBS = ['read', 'create', 'update', 'delete'];
+  const rowGuardCall = /await guardCallerRow\(/.test(gw);
+  const guardedVerbs = new Set();
+  for (const m of gw.matchAll(/verbName === '(read|create|update|delete)'/g)) guardedVerbs.add(m[1]);
+  for (const m of gw.matchAll(/\[([^\]]*)\]\.includes\(verbName\)/g)) {
+    const listed = m[1].split(',').map((s) => s.trim().replace(/^'|'$/g, ''));
+    if (listed.every((v) => VERBS.includes(v))) listed.forEach((v) => guardedVerbs.add(v));
+  }
+  // `delete` appears in the blocked-table rule too, so coverage is judged on the guard itself: the verbs
+  // its call site admits, not every verb string in the file.
+  const callSite = /if \(([^)]*\bROW_OWNER_COLUMN\[table\][^)]*)\)[\s\S]{0,220}?await guardCallerRow\(\{[^}]*\}\)/.exec(gw)
+    ?? /if \(verbName === 'delete' && CALLER_DELETE_OWNER_COLUMN\[table\]\)[\s\S]{0,220}?await guardCallerRow\(/.exec(gw);
+  const admitted = (callSite?.[0] ?? '').match(/'(read|create|update|delete)'/g)?.map((s) => s.replace(/'/g, '')) ?? [];
+  const admitsArray = /\[['"]read['"], ?['"]update['"], ?['"]delete['"]\]\.includes\(verbName\)/.test(callSite?.[0] ?? '');
+  const guardVerbs = new Set([...(admitsArray ? ['read', 'update', 'delete'] : admitted)]);
+  check('S1 [SRC] the shipped row guard covers read, update AND delete on the owner-mapped tables — and `create` is handled by owner ASSIGNMENT, not by this guard',
+    rowGuardCall && ['read', 'update', 'delete'].every((v) => guardVerbs.has(v)) && !guardVerbs.has('create'),
+    `guard call=${rowGuardCall} verbs covered=[${[...guardVerbs].sort().join(',')}] literal verb strings in file=[${[...guardedVerbs].sort().join(',')}]`);
+  check('S2 [SRC] guardCallerRow (was guardCallerDelete) exists and derives the caller from the sealed handle, not from the request',
+    /async function guardCallerRow/.test(gw) && /resolved\?\.session\?\.userId/.test(gw)
+    && !/req\.(body|query|headers|url)/.test(gw.slice(gw.indexOf('async function guardCallerRow'), gw.indexOf('function dataGuard'))),
+    'the guard body names no request field');
+  check('S2b [SRC] the shipped owner map is exported as data and covers the six player tables',
+    Object.keys(require(path.join(ROOT, 'ncb', 'gateway.js')).ROW_OWNER_COLUMN ?? {}).length === Object.keys(OWNER_COLUMN).length,
+    JSON.stringify(Object.keys(require(path.join(ROOT, 'ncb', 'gateway.js')).ROW_OWNER_COLUMN ?? {})));
+  check('S3 [SRC] it fails closed when the owner column is empty, which is the rule the read/update extension inherited',
     /ownership_unverifiable/.test(gw));
   const policy = gw.match(/PLAYER_TABLE_WRITE_POLICY = Object\.freeze\(\{[\s\S]*?\}\)/);
   const six = Object.keys(OWNER_COLUMN).every((t) => new RegExp(`${t}: 'full'`).test(policy?.[0] ?? ''));
   check('S4 [SRC] all six tables under test really are granted `full` in the shipped policy', six === true);
 }
 
-console.table(summary.map((s) => ({ table: s.table, 'list read leaks': s.sawForeignList, 'read-by-id leaks': s.sawForeignById, 'update crosses accounts': s.rowChanged, 'ownerless writable': s.orphanTaken })));
+console.table(summary.map((s) => ({ table: s.table, 'list read still cross-account (open, needs RLS)': s.sawForeignList, 'read-by-id reaches foreign row': s.sawForeignById, 'update crosses accounts': s.rowChanged, 'ownerless writable': s.orphanTaken })));
 const failed = results.filter((r) => !r.pass);
 console.log(`\n===== ${results.length - failed.length}/${results.length} passed =====`);
 if (failed.length) { console.log('FAILING ARMS:'); failed.forEach((f) => console.log(`  - ${f.id}`)); }
