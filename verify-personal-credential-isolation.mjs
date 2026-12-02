@@ -317,13 +317,24 @@ const compiled = buildSource(variant);
 captureOn();
 const realFetch = globalThis.fetch;
 const NCB_BASE = 'https://ncb.invalid';
-// Scope the stub to the vendor origin only. An unconditional globalThis.fetch replacement also swallows
-// THIS harness's own client requests to the loopback server, so every [EXEC] HTTP arm silently measures
-// the stub instead of the app — the exact trap this repo has already recorded once.
+/* The stub is scoped to the vendor origin AND every other external host is closed, because this file's
+   fixture data contains a REAL provider endpoint (`EP` above, the shape a stored credential holds).
+   A stub that intercepted only the vendor would let any future arm that reaches the chat path dial a
+   live provider — a paid request from a gate. So nothing leaves this process except loopback, and PC14
+   asserts that egress stayed empty rather than assuming it. */
+const egress = [];
 globalThis.fetch = async (url, init = {}) => {
-  if (!String(url).startsWith(NCB_BASE)) return realFetch(url, init);
-  const r = vendorHandle(String(url), init);
-  return new Response(JSON.stringify(r.body), { status: r.status, headers: { 'content-type': 'application/json' } });
+  const u = String(url);
+  if (u.startsWith(NCB_BASE)) {
+    const r = vendorHandle(u, init);
+    return new Response(JSON.stringify(r.body), { status: r.status, headers: { 'content-type': 'application/json' } });
+  }
+  const host = (() => { try { return new URL(u).host; } catch { return u.slice(0, 40); } })();
+  if (!/^127\.0\.0\.1(:\d+)?$/.test(host)) {
+    egress.push({ host, path: u.slice(0, 80) });
+    return new Response(JSON.stringify({ status: 'error', error: 'fixture_egress_blocked' }), { status: 599, headers: { 'content-type': 'application/json' } });
+  }
+  return realFetch(url, init);
 };
 const mod = new Module(BRIDGE, null);
 mod.filename = BRIDGE;
@@ -579,6 +590,14 @@ check('PC7c [SRC] the browser gateway still refuses this table on every verb, so
 check('PC7d [SRC] the owner argument is the session id at every credential call site',
   /const userId = req\.bridgeUser\?\.id;/.test(compiled) && /readOwnCredentialRows\(req, userId/.test(compiled),
   'no call site passes a body-supplied user id as the owner');
+/* PC14 — the offline claim, measured rather than asserted. Scoping the stub to the vendor origin is
+   also what makes the HTTP arms real: an unconditional globalThis.fetch replacement swallows this
+   harness's OWN client requests to the loopback server, and every [EXEC] arm then measures the stub
+   instead of the app. Both directions are pinned here: the loopback app was reached, and nothing else
+   was. */
+check('PC14 [CTRL] nothing left this process: zero non-loopback requests, and the app itself WAS reached',
+  egress.length === 0 && responses.length >= 5,
+  `egress attempts=${egress.length} ${JSON.stringify(egress.slice(0, 2))}; ${responses.length} requests served by the loopback app; ${vendor.reads.length + vendor.writes.length + vendor.creates.length + vendor.deletes.length} vendor calls observed`);
 
 const failed = results.filter((r) => !r.pass);
 realLog(`----- variant=${variant}: ${results.length - failed.length}/${results.length} passed`);
