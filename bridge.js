@@ -65,6 +65,7 @@ const { buildClubMount, describeClubStoreState, clubHealth } = require("./clubs"
 // rather than from a second rule. What it needs from this file is the session resolver and the club
 // mount's already-built account client, so one credential pool serves both features.
 const { buildTournamentMount, describeTournamentStoreState, tournamentHealth } = require("./tournaments");
+const { buildPersonalMount, describePersonalStoreState, personalHealth } = require("./personal");
 // System Admin permanent game deletion. It rides the SAME dedicated service account and the SAME
 // `system_admins` authority as Clubs and Tournaments, and it is the only path that may destroy a
 // recorded game: the generic relay's `delete/recorded_hands` authorizes nothing on this deployment
@@ -2969,6 +2970,10 @@ app.get("/health", (req, res) => res.json({
   // this feature has no second membership rule to configure. Still no credential, email, table name or
   // row content.
   tournaments: tournamentHealth(tournamentMount),
+  // The personal library reports the same shape: configured / reason / routes / session flags. The
+  // feature's privacy claim is that its routes EXIST and fail closed with names; an operator sees
+  // exactly that here, and nothing about whose collections exist.
+  personalLibrary: personalHealth(personalMount),
   // Game deletion reports the same three facts apart from the others. Deliberately NO table names, ids,
   // or anything about which games exist: /health is unauthenticated on this deployment.
   gameDeletion: gameDeletionHealth(gameDeletionMount),
@@ -3870,6 +3875,34 @@ app.use(clubMount.router);
 // Registered next to the club mount and for the same reason: these are the only routes that may touch a
 // tournament row, and the generic table relay refuses those three tables by name.
 app.use(tournamentMount.router);
+/* THE PERSONAL LIBRARY MOUNT — the only path allowed to serve the three personal tables, registered
+ * HERE, well before `app.use(ncbMount.router)` at the gateway, exactly as §6 of the migration proposal
+ * orders it. The design is the tournament family's, and for the reason `1b3759b` measured rather than
+ * assumed: vendor row isolation is absent on this deployment, so a private collection stored behind
+ * the generic `/ncb/data/*` relay would be readable by every signed-in session. Identity arrives from
+ * `resolveSessionUser` — the same resolver every other route in this relay trusts — and each route
+ * reads the row's owner from storage before it decides anything. No route in this family accepts an
+ * owner id from a request at all, so agent F's gateway finding (a caller stamping `user_id` on create
+ * across the `full` tables) has no surface here to reach.
+ *
+ * An unconfigured deployment answers a named 503 from every route, never a 404 and never an empty
+ * list: "the personal backend is not configured" is a fact an operator can act on, while a 404 would
+ * read as "the feature does not exist" and an empty list as "you own nothing". The frontend's
+ * `createServerPersonalLibraryRepository` mirrors this state with `not_migrated`; both halves of the
+ * port fail closed in the same direction. */
+const personalMount = buildPersonalMount({
+  env: process.env,
+  // The dedicated service account, shared with Clubs and Tournaments: one sign-in pool, one cooldown,
+  // one place a credential lives. `clubMount.account` is the live client when the club feature is
+  // configured; the mount builds its own from the same credential names otherwise and fails closed.
+  clubAccount: clubMount.account || null,
+  authenticate: async (req) => {
+    const resolved = await resolveSessionUser(req);
+    if (!resolved.ok) return { ok: false, status: resolved.status, code: resolved.code };
+    return { ok: true, id: resolved.userId, role: resolved.role };
+  }
+});
+app.use(personalMount.router);
 /* SYSTEM ADMIN GAME DELETION — mounted alongside the club mount, for the reason `clubs/index.js` gives:
  * an absent route answers 404, and a 404 reads as "NodeSend has no deletion feature" rather than as a
  * configuration refusal. Mounted and 503-ing tells the administrator the truth.
@@ -4407,6 +4440,10 @@ if (require.main === module) {
       // Same reasoning as Clubs: a tournament feature that cannot store anything is invisible from the
       // outside unless the container says so when it starts.
       tournaments: describeTournamentStoreState(),
+      // The same visibility for the personal library. Its 503 is a designed state the frontend port
+      // mirrors (`not_migrated`), and an operator must be able to SEE that at boot rather than infer
+      // it from a player being told their library cannot load.
+      personalLibrary: describePersonalStoreState(),
       // Printed at boot for the same reason: an administrator whose deletion route cannot reach the
       // store must learn that at startup, not from a 503 on a destructive click.
       gameDeletion: gameDeletionHealth(gameDeletionMount),
@@ -4531,6 +4568,7 @@ module.exports = {
   // makes, and the schema reader the mount actually consults — not a copy that could drift from either
   // repo. `tournamentMount` is what `app.use` registered.
   buildTournamentMount, describeTournamentStoreState, tournamentHealth, tournamentMount,
+  buildPersonalMount, describePersonalStoreState, personalHealth, personalMount,
   // Game deletion, exported on the same footing as every other rule here: the gate must exercise the
   // router this process actually serves and the rules the route actually applies — not a copy.
   buildGameDeletionMount, gameDeletionHealth, gameDeletionMount,

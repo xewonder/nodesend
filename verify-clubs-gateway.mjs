@@ -1358,12 +1358,19 @@ function mountedClubPaths() {
   // asserting it would let an undeclared destructive route disappear here.
   const game = bridge.gameDeletionMount?.router
     ? collectRoutes(bridge.gameDeletionMount.router.stack ?? [], 0, emptyBucket()) : null;
+  // The personal library is a FIFTH named router, accounted by the same router-identity discipline:
+  // excluded from `unaccounted` only when it is the DECLARED mount's router, and drift-checked
+  // against its own declared route list below. An undeclared /personal route still reddens 10j.
+  const personal = bridge.personalMount?.router
+    ? collectRoutes(bridge.personalMount.router.stack ?? [], 0, emptyBucket()) : null;
+  const personalDeclared = (bridge.personalMount?.routes ?? []).map((r) => `${r.method} ${r.path}`);
   const gameDeclared = (bridge.gameDeletionMount?.routes ?? []).map((r) => `${r.method} ${r.path}`);
   const unaccounted = [];
   for (const layer of app._router.stack) {
     if (layer.name !== 'router' || !layer.handle?.stack) continue;
     if (layer.handle === bridge.clubMount.router || layer.handle === bridge.ncbMount.router
       || (bridge.tournamentMount && layer.handle === bridge.tournamentMount.router)
+      || (bridge.personalMount && layer.handle === bridge.personalMount.router)
       || (bridge.gameDeletionMount && layer.handle === bridge.gameDeletionMount.router)) continue;
     const extra = collectRoutes(layer.handle.stack, 0, emptyBucket());
     unaccounted.push(...extra.direct, ...extra.nested);
@@ -1371,6 +1378,11 @@ function mountedClubPaths() {
   return {
     direct: club.direct, nested: club.nested, gateway: gateway.direct, unaccounted,
     tournament: tournament?.direct ?? null,
+    personal: personal?.direct ?? null, personalDeclared,
+    personalDrift: personal ? [
+      ...personalDeclared.filter((r) => !personal.direct.includes(r)),
+      ...personal.direct.filter((r) => !personalDeclared.includes(r))
+    ] : null,
     game: game?.direct ?? null, gameDeclared,
     gameDrift: game ? [
       ...gameDeclared.filter((r) => !game.direct.includes(r)),
@@ -1385,7 +1397,8 @@ function mountedClubPaths() {
   };
 }
 const { direct: mounted, nested: mountedNested, gateway: mountedGateway, unaccounted: unaccountedRoutes,
-  tournament: mountedTournament, tournamentDrift, game: mountedGame, gameDrift, gameDeclared } = mountedClubPaths();
+  tournament: mountedTournament, tournamentDrift, personal: mountedPersonal, personalDeclared, personalDrift,
+  game: mountedGame, gameDrift, gameDeclared } = mountedClubPaths();
 const declared = clubRoutes.map((route) => `${route.method} ${route.path}`);
 const notMounted = declared.filter((route) => !mounted.includes(route));
 const undeclared = mounted.filter((route) => !declared.includes(route));
@@ -1451,7 +1464,7 @@ check('10i. /health.clubs.routes counts the contract routes plus exactly the dec
 // The tournament router is asserted on its own count AND on drift against its declared list, which
 // is what makes naming it here narrower than the blind exclusion it replaces: a tournament route
 // mounted without being declared (or declared without being mounted) still reddens this arm.
-check('10j. the mounted routers are exactly the club mount, the player gateway, the tournament mount and the game-deletion mount, and each is its declared surface',
+check('10j. the mounted routers are exactly the club mount, the player gateway, the tournament mount, the personal mount and the game-deletion mount, and each is its declared surface',
   unaccountedRoutes.length === 0
   && mountedGateway.length === bridge.ncbMount.health().routes
   && mountedGateway.every((route) => route.includes(' /ncb'))
@@ -1460,12 +1473,18 @@ check('10j. the mounted routers are exactly the club mount, the player gateway, 
   && Array.isArray(mountedTournament) && Array.isArray(mountedGame) && tournamentDrift.length === 0
   && mountedTournament.length === bridge.tournamentRoutes.length
   && mountedTournament.every((route) => route.includes(' /tournaments'))
+  // The personal family is counted with the same discipline: an array (not an absent key), its own
+  // declared length, every route under /personal, zero drift against the mount's own list. The
+  // mount exists because bridge.js exports it; if it ever disappears this arm reddens on `null`.
+  && Array.isArray(mountedPersonal) && (personalDrift ?? []).length === 0
+  && mountedPersonal.length === personalDeclared.length
+  && mountedPersonal.every((route) => route.includes(' /personal'))
   // The destructive route is held to the same accounting as the others: exactly one declared verb,
   // no drift, and nothing mounted under /games that the mount did not declare.
   && mountedGame !== null && (gameDrift ?? []).length === 0
   && mountedGame.length === 1 && gameDeclared.length === 1
   && mountedGame[0] === 'DELETE /games/:recordedHandId',
-  `unaccounted=[${unaccountedRoutes.join(', ')}] gateway=${mountedGateway.length}/${bridge.ncbMount.health().routes} tournament=${mountedTournament === null ? 'absent' : mountedTournament.length}/${bridge.tournamentRoutes?.length ?? 0} drift=${(tournamentDrift ?? []).join('|')} game=[${(mountedGame ?? []).join(', ')}] gameDrift=${(gameDrift ?? []).join('|')}`);
+  `unaccounted=[${unaccountedRoutes.join(', ')}] gateway=${mountedGateway.length}/${bridge.ncbMount.health().routes} tournament=${mountedTournament === null ? 'absent' : mountedTournament.length}/${bridge.tournamentRoutes?.length ?? 0} drift=${(tournamentDrift ?? []).join('|')} personal=${mountedPersonal === null ? 'absent' : mountedPersonal.length}/${personalDeclared.length} personalDrift=${(personalDrift ?? []).join('|')} game=[${(mountedGame ?? []).join(', ')}] gameDrift=${(gameDrift ?? []).join('|')}`);
 
 // ── pure authority decision, without any I/O at all ─────────────────────────
 const pureDenials = [

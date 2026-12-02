@@ -369,13 +369,38 @@ check('5a1. the gateway module exports the blocked tournament set, its refusal n
     stillAllowListed: TOURNAMENT_NAMES_AT_ISSUE.filter((t) => (blockedExpectations.DEFAULT_TABLES ?? []).includes(t))
   }));
 
+// The personal family, learned the same way the tournament one was (5a1 exists precisely so a stale
+// literal here reports a FAILURE and not a crash): three tables, blocked as data, named refusal.
+const PERSONAL_NAMES_AT_ISSUE = ['personal_collections', 'personal_boards', 'personal_board_plays'];
+const personalBlockedSet = blockedExpectations.PERSONAL_TABLES ?? PERSONAL_NAMES_AT_ISSUE;
+check('5a6. the gateway module exports the blocked personal set, its refusal name and its membership in NEVER_THROUGH_THE_GATEWAY as data',
+  Array.isArray(blockedExpectations.PERSONAL_TABLES)
+    && PERSONAL_NAMES_AT_ISSUE.every((t) => blockedExpectations.PERSONAL_TABLES.includes(t))
+    && blockedExpectations.PERSONAL_TABLES.length === PERSONAL_NAMES_AT_ISSUE.length
+    && blockedExpectations.PERSONAL_GATEWAY_REFUSAL === 'personal_via_gateway_only'
+    && typeof blockedExpectations.PERSONAL_GATEWAY_DETAIL === 'string'
+    && PERSONAL_NAMES_AT_ISSUE.every((t) => blockedExpectations.NEVER_THROUGH_THE_GATEWAY.includes(t))
+    && PERSONAL_NAMES_AT_ISSUE.every((t) => !blockedExpectations.DEFAULT_TABLES.includes(t))
+    && PERSONAL_NAMES_AT_ISSUE.every((t) => blockedExpectations.PLAYER_TABLE_WRITE_POLICY[t] === undefined),
+  JSON.stringify({ set: blockedExpectations.PERSONAL_TABLES ?? null, refusal: blockedExpectations.PERSONAL_GATEWAY_REFUSAL ?? null }));
+
 for (const table of ncbGatewayClubTables) {
   const isTournament = tournamentBlockedSet.includes(table);
+  const isPersonal = personalBlockedSet.includes(table);
   const refusedCall = await call('GET', `/ncb/data/read/${table}`, { token: tokenA });
-  check(`5a. ${isTournament ? 'tournament' : 'club'} table ${table} is refused at the gateway (it belongs to the service-account path)`,
-    refusedCall.status === 403 && refusedCall.json?.error === (isTournament
-      ? blockedExpectations.TOURNAMENT_GATEWAY_REFUSAL : 'table_not_allowed'),
+  check(`5a. ${isPersonal ? 'personal' : isTournament ? 'tournament' : 'club'} table ${table} is refused at the gateway (it belongs to the service-account path)`,
+    refusedCall.status === 403 && refusedCall.json?.error === (isPersonal
+      ? (blockedExpectations.PERSONAL_GATEWAY_REFUSAL ?? 'personal_via_gateway_only')
+      : isTournament
+        ? blockedExpectations.TOURNAMENT_GATEWAY_REFUSAL : 'table_not_allowed'),
     `${refusedCall.status} ${refusedCall.text?.slice(0, 90)}`);
+  if (isPersonal) {
+    const personalWrite = await call('POST', `/ncb/data/create/${table}`, { token: tokenA, body: { owner_user_id: 'forged' } });
+    check(`5a7. a personal write to ${table} names the /personal routes and is refused before any dispatch`,
+      personalWrite.status === 403 && personalWrite.json?.error === 'personal_via_gateway_only'
+        && /\/personal/.test(String(personalWrite.json?.detail ?? '')),
+      `${personalWrite.status} ${personalWrite.text?.slice(0, 120)}`);
+  }
 }
 const tournamentNamed = await call('POST', '/ncb/data/create/tournaments', { token: tokenA, body: { name: 'forged' } });
 check('5a2. a tournament write names the route it moved to, and reaches no upstream call',
