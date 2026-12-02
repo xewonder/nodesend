@@ -102,12 +102,17 @@ if (!variant) {
   for (const v of Object.keys(EXPECTED_RED)) {
     console.log(`\n########## VARIANT ${v} ##########`);
     let out = '';
+    let childExit = 0;
+    // `execFileSync` THROWS on a non-zero child, so the status has to be recovered from the error
+    // object rather than lost. It is then enforced below: a variant whose content says "failures" must
+    // exit 1, and a clean variant must exit 0 — otherwise the exit status is a second, untested story
+    // about the same run, and any status-trusting runner gets a false green.
     try { out = execFileSync(process.execPath, [fileURLToPath(import.meta.url), `--variant=${v}`], { encoding: 'utf8', maxBuffer: 1e8 }); }
-    catch (e) { out = String(e.stdout || '') + String(e.stderr || ''); }
+    catch (e) { out = String(e.stdout || '') + String(e.stderr || ''); childExit = typeof e.status === 'number' ? e.status : -1; }
     process.stdout.write(out);
     const red = [...out.matchAll(/^FAIL\s+\[\w+\]\s+([A-Za-z0-9]+)/gm)].map((m) => m[1]);
     const sum = /----- variant=(\w+): (\d+)\/(\d+) passed/.exec(out);
-    rows.push({ v, red, sum, total: sum ? Number(sum[3]) : -1 });
+    rows.push({ v, red, sum, total: sum ? Number(sum[3]) : -1, childExit });
   }
   console.log('\n===== MUTANT ENFORCEMENT (an arm that cannot fail is an arm that proves nothing) =====');
   let bad = 0;
@@ -115,9 +120,11 @@ if (!variant) {
     const want = EXPECTED_RED[r.v];
     const unexpected = r.red.filter((a) => !want.includes(a));
     const missing = want.filter((a) => !r.red.includes(a));
-    const ok = r.sum !== null && unexpected.length === 0 && missing.length === 0;
+    const statusHonest = want.length === 0 ? r.childExit === 0 : r.childExit === 1;
+    const ok = r.sum !== null && unexpected.length === 0 && missing.length === 0 && statusHonest;
     if (!ok) bad += 1;
     console.log(`${ok ? 'PASS' : 'FAIL'}  [parent] ${r.v}: ${r.sum ? `${r.sum[2]}/${r.sum[3]} green` : 'NO SUMMARY LINE'}` +
+      `  child exit=${r.childExit}${statusHonest ? '' : ' (DISAGREES with the content verdict)'}` +
       `${missing.length ? `  arms predicted red but QUIET: ${missing.join(',')}` : ''}` +
       `${unexpected.length ? `  arms red but NOT predicted: ${unexpected.join(',')}` : ''}`);
   }
@@ -447,5 +454,10 @@ console.log(`----- variant=${variant}: ${results.length - failed.length}/${resul
 if (failed.length) console.log(`FAILED: ${failed.map((f) => f.id).join(' | ')}`);
 server.close();
 fake.close();
-process.exit(0);
+// The exit status must AGREE with the verdict. `process.exit(0)` unconditionally here handed a false
+// green to any `&&`-chained shell, CI step or runner that trusts the status instead of parsing log
+// content — the defect already recorded for verifySetBoardGeneration. Nothing about the reported tallies
+// changes: the parent reads CONTENT, and it survives this non-zero exit because `execFileSync` throws on
+// one and its catch already recovers stdout from the error.
+process.exit(failed.length ? 1 : 0);
 }
