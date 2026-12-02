@@ -2883,6 +2883,11 @@ app.get("/", (req, res) => res.json({
     tricksterBidSuggest: "POST /trickster/bid/suggest-bid",
     tricksterPlayHealth: "GET /trickster/play/health",
     tricksterPlaySuggest: "POST /trickster/play/suggest-card",
+    // The capability reads, listed with the same visibility as the routes above. They are named
+    // apart in the comment because they are a different kind of thing: a list of what the engine
+    // can do, not a decision, and no table is ever read from here.
+    tricksterBidBiddingOptions: "GET /trickster/bid/bidding-options",
+    tricksterPlayBiddingCapabilities: "GET /trickster/play/bidding-capabilities",
     // Named so an operator can see the surface exists. No table name appears here or in
     // any response body: the route is described by what it does, not by where it reads.
     invitationValidate: "POST /auth/validate-invitation",
@@ -2915,7 +2920,7 @@ app.get("/", (req, res) => res.json({
     // client-supplied role or user id is refused rather than consulted.
     clubs: "BridgeMind Bearer session + server-side club membership (system_admins / club_memberships)"
   },
-  trickster: { auth: "BridgeMind Bearer session", upstreams: tricksterConfiguredState(), timeoutMs: tricksterTimeoutMs(), apiKeyConfigured: Boolean(process.env.TRICKSTER_API_KEY) },
+  trickster: { routes: TRICKSTER_ROUTE_COUNT, auth: "BridgeMind Bearer session", upstreams: tricksterConfiguredState(), timeoutMs: tricksterTimeoutMs(), apiKeyConfigured: Boolean(process.env.TRICKSTER_API_KEY) },
   // Listed apart from `trickster` because the two surfaces differ in the two ways an operator needs to see:
   // this one charges quota, and it demands a second proof beyond the session.
   multiplayer: mpGatewayHealth(),
@@ -2937,7 +2942,7 @@ app.get("/health", (req, res) => res.json({
   // Operator visibility for the Trickster gateway: hosts and configuration only,
   // never a key. The two upstream hosts are public by nature; the API key is
   // reported as configured/not configured and is never read out.
-  trickster: { routes: 4, auth: "BridgeMind Bearer session", upstreams: tricksterConfiguredState(), timeoutMs: tricksterTimeoutMs(), apiKeyConfigured: Boolean(process.env.TRICKSTER_API_KEY) },
+  trickster: { routes: TRICKSTER_ROUTE_COUNT, auth: "BridgeMind Bearer session", upstreams: tricksterConfiguredState(), timeoutMs: tricksterTimeoutMs(), apiKeyConfigured: Boolean(process.env.TRICKSTER_API_KEY) },
   // The multiplayer surface is reported separately from the human one precisely because the two differ in
   // the ways that matter to an operator: this one is metered, and it needs a second, server-held proof.
   // `ticketSecretConfigured:false` means the routes exist but refuse everything, which is the intended
@@ -3137,7 +3142,8 @@ app.post("/quota", requireApiKey, quotaHandler);
 // BridgeMind's frontend is a STATIC Vite build with no server of its own, and the
 // two TRICKSTER services (bidding, card play) send no CORS headers and answer a
 // preflight with 405, so a browser page can neither host these routes nor call the
-// services directly. These four routes are the way in. They are a transport, not a
+// services directly. These routes are the way in: the health and suggest pairs below,
+// plus the two read-only capability reads further down. They are a transport, not a
 // player: the incoming JSON body is forwarded unchanged, the upstream status is
 // preserved, and the documented response shape is validated before anything is
 // handed back. No bid and no card is ever decided here, and nothing falls back to
@@ -3153,18 +3159,46 @@ app.post("/quota", requireApiKey, quotaHandler);
 const TRICKSTER_UPSTREAMS = {
   bid: {
     env: "TRICKSTER_BID_URL", default: "https://bid.bridgemind.app",
-    endpoints: { health: "/health", suggest: "/suggest-bid" }
+    endpoints: { health: "/health", suggest: "/suggest-bid", "bidding-options": "/bidding-options" }
   },
   play: {
     env: "TRICKSTER_PLAY_URL", default: "https://play.bridgemind.app",
-    endpoints: { health: "/health", suggest: "/suggest-card" }
+    endpoints: { health: "/health", suggest: "/suggest-card", "bidding-capabilities": "/bidding-capabilities" }
   }
 };
+// The authenticated, read-only capability surface: gateway path -> [service, operation], where
+// the operation names the endpoint in TRICKSTER_UPSTREAMS above. It is a closed table, and it is
+// the only way a capability target is chosen — there is no URL, path or service a caller can
+// supply that this relay will follow. The Bidding service publishes GET /bidding-options (the
+// bidding registry's own discovery answer) and the Play service publishes GET
+// /bidding-capabilities (the projection of the same registry that tricksterPlay.js is pinned to);
+// both are lists of what the engine can do, and neither decides anything, so neither can produce
+// a bid, a card or a legality answer at a table.
+const TRICKSTER_CAPABILITY_ROUTES = {
+  "/trickster/bid/bidding-options": ["bid", "bidding-options"],
+  "/trickster/play/bidding-capabilities": ["play", "bidding-capabilities"]
+};
+const TRICKSTER_CAPABILITY_KEYS = new Set(
+  Object.values(TRICKSTER_CAPABILITY_ROUTES).map(([service, operation]) => `${service}:${operation}`)
+);
+// One place names the size of the surface, so the index route and /health cannot drift apart.
+const TRICKSTER_ROUTE_COUNT = 4 + Object.keys(TRICKSTER_CAPABILITY_ROUTES).length;
 // The one documented success shape per operation. Anything else is a contract
 // change, and it is refused rather than forwarded into a game state.
+// A capability payload is the exception, and the exception is spelled here rather than hidden in
+// the proxy: the registry is versioned by the service, not by this relay, so NO key set is
+// asserted and NOTHING is defaulted. An older payload that publishes no `fundamentals` claim must
+// arrive exactly as it was written, because the frontend's fail-safe reads the ABSENCE as
+// "withheld" — a relay that filled the field in would turn a missing claim into a granted one and
+// open a product gate nobody published. The only requirements are that the answer is a JSON object
+// carrying at least one key; an empty object is refused, because a 200 with nothing in it is the
+// one answer a caller could mistake for "this registry has no conventions".
+const TRICKSTER_CAPABILITY_SHAPE = "capability-pass-through";
 const TRICKSTER_RESPONSE_SHAPES = {
   "bid:health": ["status"], "play:health": ["status"],
-  "bid:suggest": ["bid"], "play:suggest": ["suit", "rank"]
+  "bid:suggest": ["bid"], "play:suggest": ["suit", "rank"],
+  "bid:bidding-options": TRICKSTER_CAPABILITY_SHAPE,
+  "play:bidding-capabilities": TRICKSTER_CAPABILITY_SHAPE
 };
 // Read per request, so an operator can repoint a service without a restart.
 // https (or loopback for a local test) with no embedded credentials, or the
@@ -3205,8 +3239,10 @@ function tricksterSafeError(parsed, status) {
 function tricksterShapeOk(shapeKey, payload) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
   const expected = TRICKSTER_RESPONSE_SHAPES[shapeKey];
+  if (!expected) return false;
+  if (expected === TRICKSTER_CAPABILITY_SHAPE) return Object.keys(payload).length > 0;
   const keys = Object.keys(payload).sort();
-  if (!expected || keys.length !== expected.length || keys.join() !== [...expected].sort().join()) return false;
+  if (keys.length !== expected.length || keys.join() !== [...expected].sort().join()) return false;
   if (shapeKey === "bid:suggest") return typeof payload.bid === "string" && payload.bid.length > 0 && payload.bid.length <= 8;
   if (shapeKey === "play:suggest") return Number.isInteger(payload.suit) && Number.isInteger(payload.rank);
   return typeof payload.status === "string" && payload.status.length <= 64;
@@ -3232,6 +3268,15 @@ async function proxyTrickster(service, operation, req, res, fetchImpl = globalTh
     return res.status(503).json({ error: `${service === "play" ? "TRICKSTER_PLAY_URL" : "TRICKSTER_BID_URL"} is not a valid https URL` });
   }
   const isPost = req.method === "POST";
+  const shapeKey = `${service}:${operation}`;
+  // Read-only, enforced here and not only on the route list: a capability relay answers GET and
+  // nothing else, so registering one on a write verb later cannot turn a discovery read into a
+  // call that mutates an upstream service. No body is ever forwarded on this path either.
+  if (TRICKSTER_CAPABILITY_KEYS.has(shapeKey) && req.method !== "GET") {
+    safeEvent("trickster_read_only_refused", { requestId, service, operation, method: req.method });
+    res.setHeader("Allow", "GET");
+    return res.status(405).json({ error: "Method not allowed." });
+  }
   let serializedBody;
   if (isPost) {
     if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
@@ -3282,7 +3327,6 @@ async function proxyTrickster(service, operation, req, res, fetchImpl = globalTh
       error: tricksterSafeError(payload, upstream.status), upstreamStatus: upstream.status
     });
   }
-  const shapeKey = `${service}:${operation}`;
   if (!tricksterShapeOk(shapeKey, payload)) {
     safeEvent("trickster_unexpected_shape", { requestId, service, operation, keys: payload && typeof payload === "object" ? Object.keys(payload).join(",") : typeof payload });
     return res.status(502).json({ error: "trickster_unexpected_shape" });
@@ -3300,6 +3344,14 @@ function tricksterMethodNotAllowed(req, res) {
   res.setHeader("Allow", "POST");
   return res.status(405).json({ error: "Method not allowed." });
 }
+// The capability mirror of the same rule. These paths publish a list and change nothing, so GET
+// is the only verb that exists on them, and every other verb is refused here as well as inside
+// `proxyTrickster` — a write never reaches an upstream, and never falls through to the 404 the
+// SPA catch-all would give either.
+function tricksterCapabilityNotAllowed(req, res) {
+  res.setHeader("Allow", "GET");
+  return res.status(405).json({ error: "Method not allowed." });
+}
 
 app.get("/trickster/bid/health", requireBridgeSession, (req, res) => proxyTrickster("bid", "health", req, res));
 app.get("/trickster/play/health", requireBridgeSession, (req, res) => proxyTrickster("play", "health", req, res));
@@ -3307,6 +3359,23 @@ app.post("/trickster/bid/suggest-bid", requireBridgeSession, (req, res) => proxy
 app.post("/trickster/play/suggest-card", requireBridgeSession, (req, res) => proxyTrickster("play", "suggest", req, res));
 app.get("/trickster/bid/suggest-bid", requireBridgeSession, tricksterMethodNotAllowed);
 app.get("/trickster/play/suggest-card", requireBridgeSession, tricksterMethodNotAllowed);
+
+// The capability relay. Same session guard as the four routes above — no second auth mechanism,
+// no relay key, no body — and the same transport, so the one copy of the upstream contract
+// (fixed base from TRICKSTER_UPSTREAMS, the reserved server-side x-api-key, the timeout, the
+// sanitised error shapes) governs these reads too. They are unmetered on purpose, exactly like
+// the human health and suggest routes: a capability list is not a decision, it spends no
+// AI seat and no quota, and nothing on this path dispatches anything.
+app.get("/trickster/bid/bidding-options", requireBridgeSession, (req, res) => proxyTrickster("bid", "bidding-options", req, res));
+app.get("/trickster/play/bidding-capabilities", requireBridgeSession, (req, res) => proxyTrickster("play", "bidding-capabilities", req, res));
+app.post("/trickster/bid/bidding-options", requireBridgeSession, tricksterCapabilityNotAllowed);
+app.post("/trickster/play/bidding-capabilities", requireBridgeSession, tricksterCapabilityNotAllowed);
+app.put("/trickster/bid/bidding-options", requireBridgeSession, tricksterCapabilityNotAllowed);
+app.put("/trickster/play/bidding-capabilities", requireBridgeSession, tricksterCapabilityNotAllowed);
+app.patch("/trickster/bid/bidding-options", requireBridgeSession, tricksterCapabilityNotAllowed);
+app.patch("/trickster/play/bidding-capabilities", requireBridgeSession, tricksterCapabilityNotAllowed);
+app.delete("/trickster/bid/bidding-options", requireBridgeSession, tricksterCapabilityNotAllowed);
+app.delete("/trickster/play/bidding-capabilities", requireBridgeSession, tricksterCapabilityNotAllowed);
 
 // ── MULTIPLAYER AI DECISION GATEWAY (metered, dedicated) ───────────────────
 // BridgeMind-Live's AI seats need the same two services, but they are NOT the same kind of
@@ -3716,7 +3785,33 @@ function systemAiEndpointDecision(provider, endpoint) {
 
 async function resolveSystemAiAuthority(req, config) {
   const source = await resolveUserAiSource(req, req.bridgeUser?.id);
-  if (source?.aiSource !== AI_SOURCE_SYSTEM || source.reason) return { system: false, reason: source?.reason ?? null };
+  /* WHO MAY LEAVE THE SYSTEM PATH, and it is exactly one case: a stored, literal `user`. Every other
+     resolution — a recorded `system`, NO settings row at all, a NULL or unrecognised value, duplicate
+     rows, an unreadable settings table, no identity — is System AI, because that is the application's
+     own default and not an invention here: Greta's `normalizeAiSource` maps anything that is not
+     literally 'user' to 'system', its `isSystemAiUser` treats a missing row as System AI, and its
+     settings writer stores the literal 'system'. The shape this replaces returned `system: false` for
+     all of them on the strength of `source.reason` merely being SET, which handed a brand-new account
+     — one with no settings row yet — the caller's own provider key on a deployment that had just
+     mandated System AI, silently and while the quota ledger billed it as System. That divergence is
+     the defect this branch closes.
+
+     The legacy degradation survives exactly where it belongs. With `SYSTEM_AI_REQUIRED` unset, a
+     missing or ambiguous setting still falls through to the caller's credential, because refusing
+     there would break every installation that never adopted System AI — an unconfigured deployment
+     must degrade, not refuse. Under the flag, ambiguity resolves toward the SYSTEM configuration and
+     any failure to read it is refused with its own named code, never toward a personal key.
+
+     Nothing on this branch is client-supplied: `source` is a storage read of `user_settings.ai_source`
+     scoped to the id the SESSION resolved, so a header, a body field or a forged `usage` cannot move
+     it. The one thing a caller does choose — the usage scope — is validated below and cannot select
+     its way out of this decision. */
+  if (source?.aiSource === AI_SOURCE_OWN) return { system: false, reason: null };
+  if (source?.reason && !systemAiRequired()) return { system: false, reason: source.reason };
+  // Observable, because "the default was applied" is a billing fact an operator must be able to see:
+  // this account had no usable recorded choice and was served as System AI anyway. Sanitized sink, id
+  // and reason only, and it is the same event shape the legacy branch below already emits.
+  if (source?.reason) safeEvent("system_ai_default_applied", { reason: source.reason, userId: req.bridgeUser?.id ?? null });
   const rawUsage = config?.usage;
   const blank = rawUsage === undefined || rawUsage === null || String(rawUsage).trim() === '';
   // A missing usage is the deployment-skew case (the shipped bundle predates the field) and falls
@@ -4407,6 +4502,10 @@ module.exports = {
   // HTTP through `app`, which is what proves the session guard is attached.
   TRICKSTER_UPSTREAMS, TRICKSTER_RESPONSE_SHAPES, tricksterBaseUrl, tricksterTimeoutMs,
   tricksterUpstreamHeaders, tricksterSafeError, tricksterShapeOk, tricksterConfiguredState,
+  // The capability surface and the transport it rides, exported for the same reason: the gate must
+  // assert the REAL fixed route table, the REAL read-only rule inside the relay and the REAL
+  // pass-through shape decision, not copies that could drift from what ships.
+  TRICKSTER_CAPABILITY_ROUTES, TRICKSTER_CAPABILITY_SHAPE, TRICKSTER_ROUTE_COUNT, proxyTrickster,
   // The multiplayer gateway's own rules, exported for the same reason: the harness must reject a forged
   // ticket with the REAL verifier rather than a copy that could drift from it.
   MP_TICKET_HEADER, MP_TICKET_SECRET_ENV, MP_TICKET_MAX_TTL_MS, MP_VERSION, MP_SEATS,

@@ -490,13 +490,6 @@ console.log('\n── ORPHAN: are the other twelve credential rows required? ─
   })(ROOT);
   const readers = files.filter((f) => {
     const text = fs.readFileSync(f, 'utf8');
-    // CORRECTION (agent F, preserving this arm's intent, not its accidental behaviour): the arm's own
-    // words are "the only SHIPPED files with a CODE reference". Markdown documentation is not shipped
-    // code, and a security review that names the table in prose was being counted as a reader — which
-    // made ORPHAN-3 fail in any tree carrying docs, for a reason that has nothing to do with the
-    // product. Only the file KIND filter changed below; every code-line assertion inside the arm is
-    // untouched, so a real second code path to the table would still redden it.
-    if (/\.md$/i.test(path.basename(f))) return false;
     return text.includes('system_ai_credentials') && !/verify-|\.env\.example|REPORT/.test(path.basename(f));
   }).map((f) => path.relative(ROOT, f).replace(/\\/g, '/'));
   // bridge.js names the table in prose only. A reference on a CODE line would be a path to the table,
@@ -677,9 +670,46 @@ console.log('\n── SYSREQ: the guard that makes the silent fallback impossibl
   check('SYSREQ-3 [SRC] on a resolved System call the caller\'s own key material is not consulted at all',
     /const keyForThisCall = async \(\) => \(systemOn \? authority\.apiKey : await resolveRequestApiKey\(req, effConfig\)\);/.test(bridgeSrc),
     'config.encryptedApiKey and config.credentialId are unreachable when systemOn');
-  check('SYSREQ-4 [SRC] the guard is scoped to a RECORDED ai_source of system: an account with no settings row keeps the legacy path even with the flag on',
-    /if \(source\?\.aiSource !== AI_SOURCE_SYSTEM \|\| source\.reason\) return \{ system: false, reason: source\?\.reason \?\? null \};/.test(bridgeSrc),
-    'pinned end-to-end by SR-1..SR-7 in verify-session-quota.mjs');
+  check('SYSREQ-4 [SRC] only a STORED literal user leaves the system path — the blanket `|| source.reason` early-return that let a settings-less account fall back is gone',
+    /if \(source\?\.aiSource === AI_SOURCE_OWN\) return \{ system: false, reason: null \};/.test(bridgeSrc)
+    && !/if \(source\?\.aiSource !== AI_SOURCE_SYSTEM \|\| source\.reason\)/.test(bridgeSrc),
+    'bridge.js resolveSystemAiAuthority');
+  check('SYSREQ-5 [SRC] with the flag UNSET a missing or ambiguous setting still degrades to the caller credential — an unconfigured deployment is not refused',
+    /if \(source\?\.reason && !systemAiRequired\(\)\) return \{ system: false, reason: source\.reason \};/.test(bridgeSrc),
+    'the pre-feature rollback state is preserved exactly');
+  check('SYSREQ-6 [SRC] with the flag SET an applied default is emitted to the sanitized audit sink, so a default-driven System AI call is observable',
+    /if \(source\?\.reason\) safeEvent\("system_ai_default_applied", \{ reason: source\.reason, userId: req\.bridgeUser\?\.id \?\? null \}\);/.test(bridgeSrc),
+    'system_ai_default_applied');
+
+  // Nothing client-supplied participates: the decision is a function of the session id and storage.
+  // The body is cut at the first column-0 closing brace, tolerating CRLF — a checkout on Windows ends
+  // lines with \r\n, and searching for "\n}\n" silently scanned 50KB of unrelated code instead.
+  const fnStart = bridgeSrc.indexOf('async function resolveSystemAiAuthority');
+  const fnTail = /\r?\n\}\r?\n/.exec(bridgeSrc.slice(fnStart));
+  const fnBody = bridgeSrc.slice(fnStart, fnStart + (fnTail ? fnTail.index : 0));
+  check('SYSREQ-7 [SRC] the guard reads only the session id and storage — no header, body field, claimed billing source or client ai_source can reach it',
+    fnBody.length > 0 && fnBody.length < 12000
+    && fnBody.includes('resolveUserAiSource(req, req.bridgeUser?.id)')
+    && !/req\.headers|req\.body|requestBillingSource|config\?\.aiSource|config\.aiSource|x-ai-billing-source/.test(fnBody),
+    `${fnBody.length} bytes of resolveSystemAiAuthority scanned`);
+
+  // The relay's effective default must agree with the consumer's user-facing default. Greta is a
+  // separate repo, so this reads a local checkout or snapshot when one is present and reports a GAP
+  // when neither exists — a gate must not silently pass on a file it could not find.
+  const gretaCandidates = [
+    path.join(ROOT, '..', 'BridgeMind-Greta', 'src', 'services', 'aiSource.js'),
+    path.join(ROOT, '.qwen', 'release', 'greta', 'src', 'services', 'aiSource.js'),
+    path.join(ROOT, '..', 'NodeSend', '.qwen', 'release', 'greta', 'src', 'services', 'aiSource.js')
+  ];
+  const gretaFile = gretaCandidates.find((f) => fs.existsSync(f));
+  if (gretaFile) {
+    const g = fs.readFileSync(gretaFile, 'utf8').replace(/\r\n/g, '\n');
+    check('SYSREQ-8 [SRC-consumer] Greta\'s own default is System AI for anything not literally user, so the relay\'s new effective default agrees with the user-facing one',
+      /=== AI_SOURCE_USER\s*\?\s*AI_SOURCE_USER\s*:\s*AI_SOURCE_SYSTEM/.test(g),
+      gretaFile.replace(/\\/g, '/').slice(-60));
+  } else {
+    gap('SYSREQ-8-GAP', 'no Greta checkout or snapshot is reachable from this candidate, so the consumer default could not be re-read here');
+  }
   gap('SYSREQ-GAP', 'the flag lives in the deployment environment (Coolify), which this gate must not touch: confirm SYSTEM_AI_REQUIRED=1 is set BEFORE, not after, the policy flip');
 }
 
