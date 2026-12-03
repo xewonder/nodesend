@@ -747,8 +747,361 @@ async function requestProvider({ provider, config, resolvedApiKey, path, method 
     relayElapsedMs: Math.round(metrics.relayTotalMs),
     usagePresent: Boolean(parsed && typeof parsed === "object" && parsed.usage)
   });
-  return { ok: response.ok, status: response.status, body: parsed, metrics };
+  /* One header is carried out of the provider response and it is the only one the relay has a use
+     for: `retry-after` is an instruction, and without it the caller cannot know how long to wait.
+     The header map itself is NOT returned — a provider response header set routinely contains an
+     account label, a request id and a plan name, and nothing downstream needs them. */
+  return {
+    ok: response.ok, status: response.status, body: parsed, metrics,
+    retryAfterHeader: readRetryAfterHeader(response)
+  };
 }
+
+/* Reads a numeric `Retry-After` only. An HTTP-date is left uninterpreted rather than turned into a
+   countdown, because parsing one here would make the relay's clock an untestable dependency of the
+   player's wait, and every caller already treats an absent value as "no instruction". */
+function readRetryAfterHeader(response) {
+  try {
+    const raw = response?.headers?.get?.("retry-after");
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!/^\d{1,7}$/.test(trimmed)) return null;
+    const seconds = Number(trimmed);
+    return Number.isSafeInteger(seconds) ? seconds : null;
+  } catch {
+    return null;
+  }
+}
+
+/* ── PROVIDER FAILURE CAUSE (the answer to "why did the provider say no") ─────
+   A provider refusal used to be classified by HTTP status alone, and status cannot carry this
+   distinction: an exhausted monthly token plan and a two-second burst throttle BOTH arrive as 429.
+   The first is unfixable by waiting inside the current period, the second is fixed by waiting a
+   moment — so one shared answer is wrong for one of them whichever way it is written. This module
+   mints the cause name once, at the transport boundary, and every caller above it forwards that
+   name instead of re-deriving it from the status.
+
+   IT READS CODES, NEVER PROSE. The cause comes from a machine-readable `code`/`type` token compared
+   against the closed sets below. Provider `message` text is never a classification input and is
+   never forwarded: it is the one field that reliably contains a request id, an account name or an
+   echoed key fragment, and matching on its wording is the format-recognising scrubber that leaks a
+   payload carrying no marker while blanking legitimate text that does. The same rule is already
+   `verify-ncb-gateway.mjs` arm 17b's ("a code is a token, never prose"); this is that rule applied
+   to the AI transport.
+
+   UNKNOWN IS AN ANSWER, NOT A FALLBACK TO RETRYABLE. A 429 whose code this vocabulary does not know
+   is reported as a temporary rate limit — the pre-existing behaviour, kept because a throttle really
+   is the common case and a wrong-but-bounded wait is survivable. A status this vocabulary does not
+   classify at all is reported as `provider_failure_unknown` with `retryable: false`, because
+   advertising a retry the app has no evidence for is the defect that started this change. */
+const PROVIDER_CAUSE = Object.freeze({
+  QUOTA_EXHAUSTED: "provider_quota_exhausted",
+  RATE_LIMITED: "provider_rate_limited",
+  CREDENTIAL_INVALID: "provider_credential_invalid",
+  TIMEOUT: "provider_timeout",
+  UNAVAILABLE: "provider_unavailable",
+  MODEL_UNSUPPORTED: "provider_model_unsupported",
+  CONFIG_UNSUPPORTED: "provider_configuration_unsupported",
+  UNKNOWN: "provider_failure_unknown"
+});
+
+// Exactly which causes may be retried, and by whom. `false` means "retrying within this period
+// cannot change the answer", which is a different instruction to the player than "wait a moment".
+const PROVIDER_CAUSE_RETRYABLE = Object.freeze({
+  [PROVIDER_CAUSE.QUOTA_EXHAUSTED]: false,
+  [PROVIDER_CAUSE.RATE_LIMITED]: true,
+  [PROVIDER_CAUSE.CREDENTIAL_INVALID]: false,
+  [PROVIDER_CAUSE.TIMEOUT]: true,
+  [PROVIDER_CAUSE.UNAVAILABLE]: true,
+  [PROVIDER_CAUSE.MODEL_UNSUPPORTED]: false,
+  [PROVIDER_CAUSE.CONFIG_UNSUPPORTED]: false,
+  [PROVIDER_CAUSE.UNKNOWN]: false
+});
+
+/* Closed token sets, compared after normalisation. Deliberately NOT substrings of a message:
+   `insufficient_quota` matches a code field, never a sentence that happens to contain it. */
+const PROVIDER_QUOTA_CODES = new Set([
+  "insufficient_quota", "insufficient_quota_limit", "quota_exceeded", "quota_exhausted",
+  "exceeded_quota", "exceeded_current_quota", "out_of_quota", "quota_overflow",
+  "throttling.allocationquota", "allocationquota", "allocation_quota", "token_plan_exhausted",
+  "insufficient_credits", "no_credit", "billing_not_active", "account_depleted"
+]);
+const PROVIDER_RATE_CODES = new Set([
+  "rate_limit_exceeded", "rate_limit", "ratelimit", "requests_throttled", "request_throttled",
+  "too_many_requests", "throttling", "throttling.user", "throttling.ratequota", "rate_quota",
+  "burst_rate", "requests_limit_exceeded"
+]);
+const PROVIDER_CREDENTIAL_CODES = new Set([
+  "invalid_api_key", "invalid_apikey", "invalid_key", "apikey_expired", "key_expired",
+  "expired_key", "invalid_authentication_error", "authentication_error", "unauthorized",
+  "invalid_token", "no_api_key_provided", "missing_api_key", "access_denied_unauthorized"
+]);
+const PROVIDER_MODEL_CODES = new Set([
+  "model_not_found", "model_not_available", "model_does_not_exist", "invalid_model",
+  "unsupported_model", "unknown_model", "deployment_not_found"
+]);
+const PROVIDER_CONFIG_CODES = new Set([
+  "unsupported_parameter", "invalid_request_error", "unsupported_params",
+  "parameter_not_supported", "context_length_exceeded", "invalid_parameter"
+]);
+
+/** Normalises one candidate field into a comparable token, or null. A code is at most 64 chars of
+ *  [a-z0-9._-]; anything longer or shaped differently is prose and is dropped, not truncated. */
+function providerCodeToken(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 64) return null;
+  if (!/^[a-z0-9._-]+$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/** The machine-readable code fields a provider failure may carry, in the shapes the two supported
+ *  providers actually use (OpenAI-compatible `error.code`, DashScope top-level `code`). */
+function providerCodeCandidates(body) {
+  if (!body || typeof body !== "object") return [];
+  const error = body.error && typeof body.error === "object" ? body.error : {};
+  return [
+    body.code, body.error_code, body.type,
+    error.code, error.type, error.param
+  ];
+}
+
+/* A quota reset is shown ONLY when the provider stated it in a named field AND that field is a
+   date this function can parse without guessing. There is deliberately no fallback that infers a
+   date: the previous copy ("Tutor is unavailable until next month") asserted a calendar the relay
+   had never been told, and a player who is told "next month" will not retry before then. When
+   nothing parses, `resetAt` is null and the UI says only that the limit is reached. */
+const PROVIDER_RESET_FIELDS = ["reset_at", "quota_reset_at", "resets_at", "reset_time", "quota_reset_time"];
+function providerResetAt(body) {
+  if (!body || typeof body !== "object") return null;
+  const containers = [body.error, body].filter((v) => v && typeof v === "object");
+  for (const container of containers) {
+    for (const field of PROVIDER_RESET_FIELDS) {
+      const value = container[field];
+      if (typeof value !== "string" && typeof value !== "number") continue;
+      const iso = normalisedResetValue(value);
+      if (iso) return iso;
+    }
+  }
+  return null;
+}
+
+function normalisedResetValue(value) {
+  // A number is accepted only as epoch seconds or milliseconds, and only in a plausible range.
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    const ms = value > 1e11 ? value : value * 1000;
+    return plausibleResetEpoch(ms);
+  }
+  const text = value.trim();
+  /* A value that is already an ISO date or instant is forwarded VERBATIM, not re-serialised. The
+     first version normalised through `new Date(...).toISOString()`, which silently rewrote the
+     provider's `2027-01-01T00:00:00Z` as `2027-01-01T00:00:00.000Z` and turned a bare `2027-01-15`
+     into a midnight-Zero UTC instant — a precision the provider never claimed, and a timezone it
+     never named. What is validated here is the SHAPE; what is sent on is the statement. */
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/.test(text)) {
+    return Number.isFinite(Date.parse(text)) ? text : null;
+  }
+  return null;
+}
+
+function plausibleResetEpoch(ms) {
+  // Rejects anything outside 2000-2100: a zero, a negative, a board number or a token count must
+  // never be rendered to a player as a date.
+  if (!Number.isFinite(ms) || ms < 946_684_800_000 || ms > 4_102_444_800_000) return null;
+  return new Date(ms).toISOString();
+}
+
+/** The single classification entry point. `status` is the genuine upstream HTTP status, or null
+ *  when no response was received at all (a transport throw), in which case `transportCause` names
+ *  it as "timeout" or "unreachable". */
+function classifyProviderFailure({ status, body, retryAfterSeconds, transportCause }) {
+  const codes = providerCodeCandidates(body).map(providerCodeToken).filter(Boolean);
+  const matchedCode = codes.find((code) => PROVIDER_QUOTA_CODES.has(code)
+    || PROVIDER_RATE_CODES.has(code) || PROVIDER_CREDENTIAL_CODES.has(code)
+    || PROVIDER_MODEL_CODES.has(code) || PROVIDER_CONFIG_CODES.has(code)) ?? null;
+
+  let cause;
+  if (transportCause === "timeout") cause = PROVIDER_CAUSE.TIMEOUT;
+  else if (transportCause === "unreachable") cause = PROVIDER_CAUSE.UNAVAILABLE;
+  else if (codes.some((code) => PROVIDER_QUOTA_CODES.has(code))) {
+    // A named quota code wins over the status: some providers answer plan exhaustion with a
+    // 400 or a 403, and honouring 429-only here is the exact flattening being repaired.
+    cause = PROVIDER_CAUSE.QUOTA_EXHAUSTED;
+  } else if (codes.some((code) => PROVIDER_CREDENTIAL_CODES.has(code))) {
+    cause = PROVIDER_CAUSE.CREDENTIAL_INVALID;
+  } else if (codes.some((code) => PROVIDER_MODEL_CODES.has(code))) {
+    cause = PROVIDER_CAUSE.MODEL_UNSUPPORTED;
+  } else if (codes.some((code) => PROVIDER_CONFIG_CODES.has(code))) {
+    cause = PROVIDER_CAUSE.CONFIG_UNSUPPORTED;
+  } else if (codes.some((code) => PROVIDER_RATE_CODES.has(code))) {
+    cause = PROVIDER_CAUSE.RATE_LIMITED;
+  } else if (status === 401 || status === 403) {
+    cause = PROVIDER_CAUSE.CREDENTIAL_INVALID;
+  } else if (status === 404) {
+    cause = PROVIDER_CAUSE.MODEL_UNSUPPORTED;
+  } else if (status === 408) {
+    cause = PROVIDER_CAUSE.TIMEOUT;
+  } else if (status === 429) {
+    cause = PROVIDER_CAUSE.RATE_LIMITED;
+  } else if (typeof status === "number" && status >= 500) {
+    cause = PROVIDER_CAUSE.UNAVAILABLE;
+  } else {
+    cause = PROVIDER_CAUSE.UNKNOWN;
+  }
+
+  const retryable = PROVIDER_CAUSE_RETRYABLE[cause] === true;
+  const reset = cause === PROVIDER_CAUSE.QUOTA_EXHAUSTED ? providerResetAt(body) : null;
+  return {
+    cause, retryable,
+    retryAfterSeconds: Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0 ? retryAfterSeconds : null,
+    resetAt: reset,
+    // The matched token only, so an operator can see WHY the cause was chosen. Never a message.
+    providerCode: matchedCode
+  };
+}
+
+/* The failure body, built in one place so a player-facing 429 and an administrator's connection
+   test cannot drift apart. The genuine upstream status is preserved twice — as the HTTP status the
+   relay answers with, and as `upstreamStatus` in the body — because a caller that reads the body
+   must be able to tell "the relay refused" from "the provider refused", which is the distinction
+   this whole change exists to protect. */
+function providerFailurePayload(failure, extra = {}) {
+  return {
+    success: false,
+    ...extra,
+    cause: failure.cause,
+    error: failure.cause,
+    retryable: failure.retryable,
+    upstreamStatus: failure.upstreamStatus ?? null,
+    ...(failure.retryAfterSeconds != null ? { retryAfterSeconds: failure.retryAfterSeconds } : {}),
+    ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
+    ...(failure.providerCode ? { providerCode: failure.providerCode } : {})
+  };
+}
+
+function classifyResponseFailure(result) {
+  const failure = classifyProviderFailure({
+    status: result?.status,
+    body: result?.body,
+    retryAfterSeconds: result?.retryAfterHeader
+  });
+  failure.upstreamStatus = result?.status ?? null;
+  return failure;
+}
+
+/* ── LAST-KNOWN SYSTEM PROVIDER HEALTH (in-process, scoped, bounded) ──────────
+   A credential/configuration existence check is not proof of provider health, and `/ai/system-status`
+   used to answer `available` from exactly that check. This map holds the OTHER half: what the last
+   real System call to this provider actually said. It is not a probe — nothing here dials a provider
+   that the app was not already going to dial (requirement: no new paid health check) — it is a record
+   of calls that already happened.
+
+   THREE PROPERTIES IT MUST HAVE, each because a plausible alternative was wrong:
+
+   • Scoped to usage + provider + model + credential id. Keyed on `usage` alone, one exhausted Tutor
+     plan would mark Gameplay unhealthy. Keyed without the credential, rotating a key would leave the
+     NEW credential inheriting the OLD one's failure, and an administrator who fixed the problem would
+     still be told it is broken.
+
+   • System-only. `recordSystemAiProviderOutcome` is a no-op unless the call ran on the deployment's
+     System credential. A personal key belongs to one account; writing its outcome into a map that a
+     shared player-facing route reads would expose one account's provider status to another.
+
+   • Bounded and self-clearing. A success clears the entry, the TTL expires it, and a configuration
+     save deletes every entry for that usage. So no single failed request can permanently mark
+     anything unavailable, and recovery after a change is a property of the design, not a hope.
+
+   The credential id is part of the KEY only. It is never returned in a body, and the public projection
+   below reports state and cause, not identity. */
+const SYSTEM_AI_HEALTH_TTL_MS = Number.isFinite(Number(process.env.NODESEND_SYSTEM_AI_HEALTH_TTL_MS))
+  ? Math.min(Math.max(Math.round(Number(process.env.NODESEND_SYSTEM_AI_HEALTH_TTL_MS)), 0), 3_600_000)
+  : 900_000;
+const systemAiProviderHealth = new Map();
+
+function systemAiHealthKey(scope) {
+  return [scope?.usage ?? "", scope?.provider ?? "", scope?.model ?? "", scope?.credentialId ?? ""].join("|");
+}
+
+function recordSystemAiProviderOutcome(scope, failure) {
+  if (!scope || !scope.usage) return;
+  const key = systemAiHealthKey(scope);
+  if (failure?.ok === true) {
+    systemAiProviderHealth.delete(key);
+    return;
+  }
+  if (!failure?.cause) return;
+  systemAiProviderHealth.set(key, {
+    cause: failure.cause,
+    retryable: failure.retryable === true,
+    resetAt: typeof failure.resetAt === "string" ? failure.resetAt : null,
+    observedAt: Date.now(),
+    usage: scope.usage, provider: scope.provider ?? null, model: scope.model ?? null
+  });
+}
+
+/* The public shape: state + cause + whether a retry can help, and NOTHING that identifies a
+   credential or an account. `not_observed` is an explicit value rather than an absent field so a
+   client cannot read "no health record" as "healthy" — the two are different claims, and in this
+   process a restart erases every record. */
+function systemAiHealthView(scope, now = Date.now()) {
+  if (!scope || !scope.usage) return { state: "not_observed" };
+  const entry = systemAiProviderHealth.get(systemAiHealthKey(scope));
+  if (!entry) return { state: "not_observed" };
+  if (now - entry.observedAt > SYSTEM_AI_HEALTH_TTL_MS) {
+    systemAiProviderHealth.delete(systemAiHealthKey(scope));
+    return { state: "not_observed" };
+  }
+  return {
+    state: "last_provider_failure", cause: entry.cause, retryable: entry.retryable,
+    observedAt: entry.observedAt,
+    // Forwarded only because the provider itself stated it; absent means the UI must not show a date.
+    ...(entry.resetAt ? { resetAt: entry.resetAt } : {})
+  };
+}
+
+/* The view for a route that knows the usage/provider/model but NOT the credential id — which is
+   exactly `/ai/system-status`, deliberately built that way so a player-facing answer never names a
+   credential. It matches on the three facts the route is allowed to know and returns the freshest
+   entry, or `not_observed`. Credential rotation is covered by `clearSystemAiProviderHealth`, which
+   the save route calls, so a status read can never report a retired configuration's failure. */
+function systemAiHealthViewFor({ usage, provider, model }, now = Date.now()) {
+  if (!usage) return { state: "not_observed" };
+  let best = null;
+  for (const [key, entry] of systemAiProviderHealth) {
+    if (now - entry.observedAt > SYSTEM_AI_HEALTH_TTL_MS) {
+      systemAiProviderHealth.delete(key);
+      continue;
+    }
+    if (entry.usage !== usage) continue;
+    if (provider !== undefined && entry.provider !== (provider ?? null)) continue;
+    if (model !== undefined && entry.model !== (model ?? null)) continue;
+    if (!best || entry.observedAt > best.observedAt) best = entry;
+  }
+  if (!best) return { state: "not_observed" };
+  return {
+    state: "last_provider_failure", cause: best.cause, retryable: best.retryable,
+    observedAt: best.observedAt,
+    ...(best.resetAt ? { resetAt: best.resetAt } : {})
+  };
+}
+
+/* A configuration or credential change makes every earlier provider verdict about that usage
+   obsolete, whatever the new provider/model/credential id happens to be — the old entry would
+   otherwise keep failing a configuration that has never been tried. Deleting by usage prefix (rather
+   than by the single key that changed) is what makes recovery after an edit actually reachable. */
+function clearSystemAiProviderHealth(usage) {
+  let cleared = 0;
+  for (const key of [...systemAiProviderHealth.keys()]) {
+    if (key.split("|")[0] === usage) {
+      systemAiProviderHealth.delete(key);
+      cleared += 1;
+    }
+  }
+  return cleared;
+}
+
 
 /* The chat/test/models key resolver, in the order the migration needs.
 
@@ -793,6 +1146,12 @@ async function resolveRequestApiKey(req, config) {
 async function relayAI(req, res, operation) {
   const requestId = requestIdentity(req, res);
   const lifecycle = requestLifecycle(req, res, requestId);
+  /* Declared outside the try because the error handler has to reach it: `systemOn` and `authority`
+     are block-scoped to the try, so naming either from the catch would raise a ReferenceError inside
+     the block that exists to report an error. This carries the SCOPED health key only — usage,
+     provider, model, credential id — and nothing that could be a secret. It is set once the authority
+     is decided, which happens before any provider call can be issued. */
+  let systemHealthScope = null;
   try {
     const input = req.body || {};
     const { provider, config, model, messages } = input;
@@ -820,6 +1179,17 @@ async function relayAI(req, res, operation) {
       });
     }
     const systemOn = authority.system === true;
+    /* The health key is scoped to the exact combination that produced the outcome. `usage` alone is
+       not enough: a Tutor quota exhaustion says nothing about the Gameplay configuration, and a
+       rotated credential invalidates whatever was learned about the old one. The credential id is
+       carried into the key and NEVER into a response body — `publicStatus` exists precisely so a
+       player route does not name credentials. */
+    if (systemOn) {
+      systemHealthScope = {
+        usage: authority.scope ?? null, provider: authority.provider ?? null,
+        model: authority.model ?? null, credentialId: authority.credentialId ?? null
+      };
+    }
     if (systemOn && provider !== authority.provider) {
       safeEvent("system_ai_use_provider_mismatch", { requestId, userId: req.bridgeUser?.id ?? null });
       return res.status(403).json({
@@ -861,9 +1231,10 @@ async function relayAI(req, res, operation) {
       });
       if (!result.ok) {
         res.setHeader("Server-Timing", timeHeader({ ...result.metrics, relayTotalMs: lifecycle.elapsed() }));
-        return res.status(result.status).json({
-          success: false, provider, error: "OpenAI model discovery failed", details: result.body
-        });
+        // Same rule as the chat path: the cause is named, the provider document is not forwarded.
+        const failure = classifyResponseFailure(result);
+        recordSystemAiProviderOutcome(systemHealthScope, failure);
+        return res.status(result.status).json(providerFailurePayload(failure, { provider }));
       }
       const models = Array.isArray(result.body?.data)
         ? result.body.data.filter(x => x?.id).map(x => ({
@@ -935,11 +1306,18 @@ async function relayAI(req, res, operation) {
     // Browser callers can inspect these headers if the request completes.
     res.setHeader("Server-Timing", timeHeader({ ...result.metrics, relayTotalMs: lifecycle.elapsed() }));
     if (!result.ok) {
-      return res.status(result.status).json({
-        success: false, provider, model,
-        error: `${provider === "alibaba" ? "Alibaba" : "OpenAI"} ${operation === "test" ? "model test" : "AI request"} failed`,
-        details: result.body
-      });
+      /* The cause is minted here and nowhere else on this path. `details: result.body` is GONE:
+         forwarding the provider document is what put an account label and an echoed key fragment
+         into a browser response body, and the player never needed it — the named cause is the
+         whole of what the UI branches on. The genuine upstream status stays, both as the HTTP
+         status and as `upstreamStatus`. Usage accounting is untouched: a reservation was already
+         taken before this call and is settled by the accounting block below, exactly as before. */
+      const failure = classifyResponseFailure(result);
+      recordSystemAiProviderOutcome(systemHealthScope, failure);
+      if (failure.retryAfterSeconds != null) {
+        res.setHeader("Retry-After", String(failure.retryAfterSeconds));
+      }
+      return res.status(result.status).json(providerFailurePayload(failure, { provider, model }));
     }
     if (operation === "test") {
       return res.json({
@@ -949,6 +1327,10 @@ async function relayAI(req, res, operation) {
     // Complete provider body is preserved, including usage when supplied.
     // The reservation summary rides alongside it so the client's quota badge
     // updates from the same authoritative response that granted the call.
+    // A success clears this configuration's last-known failure: without it the record would only
+    // ever age out via the TTL, and "the administrator fixed the key" would not be visible until it
+    // did. This is the recovery half of the health contract, not a bonus.
+    recordSystemAiProviderOutcome(systemHealthScope, { ok: true });
     return res.json({
       success: true, provider, model, response: result.body,
       ...(reservation?.quota ? { quota: reservation.quota } : {})
@@ -975,15 +1357,36 @@ async function relayAI(req, res, operation) {
     if (res.headersSent) return;
     if (refused) {
       res.setHeader("Server-Timing", timeHeader({ relayTotalMs: lifecycle.elapsed() }));
+      /* A credential this relay could not prepare is a CONFIGURATION fault, not a provider verdict
+         and not a service blip: waiting cannot fix it and the provider was never contacted. Naming it
+         `provider_unavailable` would invite exactly the retry that cannot succeed, which is the class
+         of error this change is repairing on the 429 side. */
+      const configFailure = {
+        cause: PROVIDER_CAUSE.CONFIG_UNSUPPORTED, retryable: false,
+        retryAfterSeconds: null, resetAt: null, providerCode: null, upstreamStatus: null
+      };
+      recordSystemAiProviderOutcome(systemHealthScope, configFailure);
       return res.status(refusedStatus).json({
-        success: false, error: error.message,
+        ...providerFailurePayload(configFailure, { provider: req.body?.provider ?? null }),
+        error: error.message,
         code: refusedStatus === 403 ? "CREDENTIAL_FORBIDDEN"
           : refusedStatus === 503 ? "CREDENTIAL_UNAVAILABLE" : "INVALID_CREDENTIAL",
         requestId
       });
     }
+    const thrownFailure = classifyProviderFailure({
+      status: null, body: null, retryAfterSeconds: null,
+      transportCause: timeout ? "timeout" : invalid ? null : "unreachable"
+    });
+    const thrownCause = invalid ? PROVIDER_CAUSE.CONFIG_UNSUPPORTED : thrownFailure.cause;
+    const finalFailure = {
+      ...thrownFailure, cause: thrownCause,
+      retryable: thrownCause === PROVIDER_CAUSE.CONFIG_UNSUPPORTED ? false : thrownFailure.retryable,
+      upstreamStatus: null
+    };
+    recordSystemAiProviderOutcome(systemHealthScope, finalFailure);
     return res.status(timeout ? 504 : invalid ? 400 : 502).json({
-      success: false,
+      ...providerFailurePayload(finalFailure, { provider: req.body?.provider ?? null }),
       error: timeout ? "NodeSend upstream timeout" : invalid ? error.message : "AI upstream request failed",
       code: timeout ? "UPSTREAM_TIMEOUT" : invalid ? "INVALID_REQUEST" : "UPSTREAM_ERROR",
       requestId
@@ -4009,7 +4412,13 @@ async function resolveSystemAiAuthority(req, config) {
   }
   return {
     system: true, scope, apiKey: resolved.apiKey,
-    provider: resolved.provider, model: resolved.model, endpoint: endpoint.endpoint
+    provider: resolved.provider, model: resolved.model, endpoint: endpoint.endpoint,
+    /* Server-side only, and it never leaves this process in a response. It is here so a provider
+       outcome can be attributed to the credential that produced it: after an administrator rotates
+       the key, a failure recorded against the OLD credential id must not keep the new one marked
+       unhealthy. `publicStatus` deliberately reports no credential identity to a player, and this
+       field does not change that — it is consumed by the in-process health map and nothing else. */
+    credentialId: resolved.credentialId ?? null
   };
 }
 
@@ -4170,6 +4579,16 @@ app.get("/ai/system-status", requireBridgeSession, async (req, res) => {
     return res.json({
       success: true, usage: state.usage, configured: state.configured, enabled: state.enabled,
       available: state.available, provider: state.provider, model: state.model,
+      /* `available` answers a CONFIGURATION question and must keep answering it; this answers a
+         different question and is carried beside it rather than folded into it. `state` is
+         `not_observed` until this process has actually seen a System call for this exact
+         usage+provider+model, so the field can never manufacture a failure that was not reported, and
+         it can never be read as a health check that was run — no probe is issued to produce it.
+         Nothing here is per-account or personal: the map only ever holds System-credential outcomes,
+         so one player cannot learn another account's provider status from this route. */
+      providerHealth: systemAiHealthViewFor({
+        usage: state.usage, provider: state.provider, model: state.model
+      }),
       // One derived value, not the administrator's tuning document: see publicStatus.
       decisionEngine: state.decisionEngine, requestId
     });
@@ -4187,7 +4606,16 @@ const systemAiTestLedger = new Map();
 function systemAiTestStamp(usage) {
   const hit = systemAiTestLedger.get(usage);
   if (!hit) return { status: "not_tested", detail: "no connection test has run in this process" };
-  return { status: hit.ok ? "tested_success" : "tested_failure", at: hit.at, category: hit.category, provider: hit.provider, model: hit.model };
+  return {
+    status: hit.ok ? "tested_success" : "tested_failure", at: hit.at,
+    // `category` carries the minted CAUSE name (or a system-AI configuration category), so a screen
+    // branches on a cause rather than re-deriving one from a status it was never given.
+    category: hit.category, cause: hit.category,
+    provider: hit.provider ?? null, model: hit.model ?? null,
+    // Only a test that actually reached the provider can say whether retrying helps.
+    ...(hit.ok ? {} : { retryable: hit.retryable === true }),
+    ...(!hit.ok && hit.resetAt ? { resetAt: hit.resetAt } : {})
+  };
 }
 
 function systemAiUnavailable(res, requestId) {
@@ -4227,6 +4655,15 @@ app.get("/ai/system-config", requireBridgeSession, requireBridgeAdmin, async (re
       parameterOverrides: state.parameterOverrides ?? null,
       credential: state.credential,
       connectionTest: systemAiTestStamp(usage),
+      /* The credential-scoped view, available here and NOT on /ai/system-status. This is the admin
+         route, so the scope can include the credential id: it distinguishes "the key currently
+         referenced failed" from "a key that has since been replaced failed", which is the difference
+         between rotating a credential again and leaving it alone. It reports the last outcome the
+         relay actually observed; it is not a probe and running this read sends nothing anywhere. */
+      providerHealth: systemAiHealthView({
+        usage, provider: state.provider, model: state.model,
+        credentialId: state.credential?.id ?? null
+      }),
       requestId
     });
   } catch {
@@ -4278,6 +4715,10 @@ app.put("/ai/system-config", requireBridgeSession, requireBridgeAdmin, async (re
     // A save changes what a test would prove, so the previous stamp is dropped instead of being
     // allowed to keep claiming success for a configuration that no longer exists.
     systemAiTestLedger.delete(usage);
+    // A saved change invalidates every provider verdict recorded for this usage, including ones keyed
+    // on a provider/model/credential that no longer exists. Without this, fixing the thing that
+    // failed would leave the screen reporting the old failure against the new configuration.
+    clearSystemAiProviderHealth(usage);
     safeEvent("system_ai_saved", { usage, provider: saved.provider, credentialRotated: saved.credentialRotated, requestId });
     return res.json({
       success: true, usage, provider: saved.provider, model: saved.model, enabled: saved.enabled,
@@ -4355,17 +4796,31 @@ app.post("/ai/system-credentials/test", requireBridgeSession, requireBridgeAdmin
       lifecycle,
       requestId
     });
-    // Classified by status alone. The upstream body can contain a request id, an account label or a
-    // echoed key fragment, and an administrator only needs to know which thing failed.
-    const category = result.ok ? "ok"
-      : (result.status === 401 || result.status === 403) ? "provider_rejected_credential"
-        : result.status === 404 ? "provider_model_not_found"
-          : result.status === 429 ? "provider_rate_limited" : "provider_error";
-    systemAiTestLedger.set(usage, { ok: result.ok, at: Date.now(), category, provider: resolved.provider, model: resolved.model });
+    /* Classified by CAUSE, with the same function the player path uses, so a connection test and a
+       real call can never disagree about what a 429 meant. Status-only classification — what this line
+       used to do — reported an exhausted monthly token plan as `provider_rate_limited`, which is the
+       answer that makes an administrator wait and a player retry. The upstream body is still never
+       copied into the response: an administrator needs to know WHICH thing failed, not what the
+       provider wrote about it. */
+    const failure = classifyResponseFailure(result);
+    const category = result.ok ? "ok" : failure.cause;
+    systemAiTestLedger.set(usage, {
+      ok: result.ok, at: Date.now(), category, provider: resolved.provider, model: resolved.model,
+      credentialId: resolved.credentialId ?? null, retryable: failure.retryable, resetAt: failure.resetAt
+    });
+    recordSystemAiProviderOutcome(
+      { usage, provider: resolved.provider, model: resolved.model, credentialId: resolved.credentialId ?? null },
+      result.ok ? { ok: true } : failure
+    );
     safeEvent("system_ai_test_result", { usage, provider: resolved.provider, status: result.status, category, requestId });
     return res.json({
       success: result.ok,
       category,
+      // The cause name, stated explicitly beside the legacy `category` field so an admin screen does
+      // not have to re-derive a verdict from a status it was never given.
+      cause: category,
+      retryable: result.ok ? null : failure.retryable,
+      ...(result.ok || !failure.resetAt ? {} : { resetAt: failure.resetAt }),
       provider: resolved.provider,
       model: resolved.model,
       credentialTested: true,
@@ -4384,10 +4839,22 @@ app.post("/ai/system-credentials/test", requireBridgeSession, requireBridgeAdmin
        and sent the operator looking at firewalls. */
     const unusableEndpoint = Number(error?.status) === 400;
     const category = unusableEndpoint ? "system_ai_endpoint_unusable" : "provider_unreachable";
-    systemAiTestLedger.set(usage, { ok: false, at: Date.now(), category });
+    systemAiTestLedger.set(usage, {
+      ok: false, at: Date.now(), category,
+      provider: resolved.provider ?? null, model: resolved.model ?? null,
+      credentialId: resolved.credentialId ?? null,
+      retryable: !unusableEndpoint, resetAt: null
+    });
+    recordSystemAiProviderOutcome(
+      { usage, provider: resolved.provider ?? null, model: resolved.model ?? null, credentialId: resolved.credentialId ?? null },
+      unusableEndpoint
+        ? { cause: PROVIDER_CAUSE.CONFIG_UNSUPPORTED, retryable: false, resetAt: null }
+        : { cause: PROVIDER_CAUSE.UNAVAILABLE, retryable: true, resetAt: null }
+    );
     safeEvent("system_ai_test_error", { usage, name: error?.name || "Error", category, requestId });
     return res.status(unusableEndpoint ? 503 : 502).json({
       success: false, error: category, status: category, usage,
+      cause: category, retryable: !unusableEndpoint,
       subject: "saved_configuration", connectionTest: systemAiTestStamp(usage), requestId
     });
   } finally {

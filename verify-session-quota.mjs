@@ -100,6 +100,16 @@ const ncb = {
 const events = [];
 const world = { providerCalls: 0, providerRequests: [], outboundUrls: [] };
 
+/* ── provider response script (added for the PF-* cause-classification arms) ──
+   DEFAULT IS NULL AND THE BEHAVIOUR IS EXACTLY WHAT IT WAS: every arm above this change sees the
+   same canned 200 it always saw, so nothing earlier can be affected by the existence of this knob.
+   When set, the next provider call answers with the scripted status/body/headers instead, and the
+   script is consumed (set back to null) so one scenario cannot leak its failure into the next — the
+   same one-fault-at-a-time discipline `ncb.fault` follows above.
+   `throws` models a transport that never produced a response, which is a different fact from a 5xx
+   and must be classified differently. */
+let providerScript = null;
+
 const ncbServer = http.createServer((req, res) => {
   let raw = '';
   req.on('data', (chunk) => { raw += chunk; });
@@ -407,6 +417,14 @@ global.fetch = async (url, opts = {}) => {
     const providerRecord = { url: u, auth: providerAuth, body: sentBody, raw: String(opts.body || ''), headers };
     world.providerRequests.push(providerRecord);
     runCensus.providerRequests.push(providerRecord);
+    if (providerScript) {
+      const script = providerScript;
+      providerScript = null;
+      if (script.throws) throw new TypeError(script.throws);
+      const headers = { 'content-type': 'application/json', ...(script.headers || {}) };
+      const payload = script.json !== undefined ? JSON.stringify(script.json) : (script.text ?? '');
+      return new Response(payload, { status: script.status ?? 500, headers });
+    }
     return new Response(JSON.stringify({
       choices: [{ message: { role: 'assistant', content: 'P7N' } }],
       usage: { prompt_tokens: 11, completion_tokens: 5, total_tokens: 16 }
@@ -3362,7 +3380,339 @@ console.log = realLog;
   seedUse();
   setAiSource('101', 'system');
   delete process.env.SYSTEM_AI_REQUIRED;
+
+  /* ── PF-* PROVIDER FAILURE CAUSE, over the same real socket and the same real relay ──────────
+   * Executed evidence for this repair: the relay must name WHY a provider said no, and must not
+   * collapse an exhausted monthly plan into the same retryable answer as a one-second throttle.
+   * Every arm drives the exported app over a real socket with the provider faked on loopback,
+   * because the defect was in what LEAVES the process, not in a helper nobody calls.
+   *
+   * STATE HYGIENE, and it is load-bearing here. The provider-health map is process-global and keyed
+   * usage+provider+model. The first draft of this section ran its classification arms on the shared
+   * `GM` model and its scoping arms on rows that `seedUse()` had just reset back to `GM` — so
+   * "a Tutor failure left Gameplay clean" passed on state an earlier arm had written. Every arm now
+   * runs on its OWN model name via pfArm(), including the model of the scope it is NOT testing, so
+   * the triple an arm reads back can only have been produced by that arm.
+   */
+  const PF_HOST = `${B}/ai/chat`;
+  const PF_MSG = 'PF-prose-marker-never-forwarded';
+  const pfModel = (n) => `qwen.pf-${n}`;
+
+  const pfCall = async ({ tok = 'tok-a', usage = 'gameplay', model, script, extra = {}, path = '/ai/chat', method = 'POST', provider = 'alibaba' }) => {
+    const prAt = world.providerRequests.length;
+    // `script: undefined` means "no script": the provider answers with its normal 200 body, which is
+    // how the recovery arm produces a genuine success without adding a second code path.
+    providerScript = script === undefined ? null : script;
+    const res = await fetch(`${B}${path}`, {
+      method,
+      headers: { 'content-type': 'application/json', Authorization: `Bearer ${tok}` },
+      body: JSON.stringify({
+        provider, model,
+        config: { usage, baseUrl: extra.baseUrl ?? (provider === 'openai' ? 'https://api.openai.com/v1' : baseUrl), ...extra },
+        ...(path === '/ai/models' ? {} : { messages: [{ role: 'user', content: '1NT' }] })
+      })
+    });
+    const body = await res.json().catch(() => null);
+    return {
+      status: res.status, body,
+      providerCalls: world.providerRequests.length - prAt,
+      retryAfter: res.headers.get('retry-after'),
+      text: JSON.stringify(body ?? {}),
+      cause: body?.cause ?? null, retryable: body?.retryable ?? null,
+      upstream: body?.upstreamStatus ?? null, resetAt: body?.resetAt ?? null,
+      seconds: body?.retryAfterSeconds ?? null
+    };
+  };
+
+  const pfStatus = async (usage = 'gameplay') => {
+    const res = await fetch(`${B}/ai/system-status?usage=${usage}`, { headers: { Authorization: 'Bearer tok-a' } });
+    return { status: res.status, body: await res.json().catch(() => null) };
+  };
+
+  /* One isolated scenario: a fresh store, the caller on System AI, and a UNIQUE model on BOTH usage
+     scopes so neither can inherit a verdict written by an earlier arm. Returns the charged delta for
+     the single call it makes, measured across its own seed rather than across the whole run. */
+  const pfArm = async (n, { usage = 'gameplay', script, extra = {}, aiSource = 'system' } = {}) => {
+    seedUse();
+    setAiSource('101', 'system');
+    const model = pfModel(n);
+    // Retire BOTH scopes' default models for the duration of this scenario, so neither the tested
+    // triple nor the sibling one can match an entry an earlier arm wrote against `GM`/`TM`.
+    for (const row of ncb.rows.system_ai_config) {
+      row.model = row.usage_scope === usage ? model : pfModel(`${n}-other`);
+      row.enabled = 1;
+    }
+    if (aiSource !== 'system') setAiSource('101', aiSource);
+    const before = usageRow('101')?.calls_used ?? 0;
+    const result = await pfCall({ usage, model, script, extra });
+    return { model, result, status: await pfStatus(usage), charged: (usageRow('101')?.calls_used ?? 0) - before };
+  };
+
+  // PF-1/2 is the defect itself: plan exhaustion must not be reported as a retryable throttle.
+  const pf1 = await pfArm('quota', { script: { status: 429, json: { error: { code: 'insufficient_quota', message: PF_MSG } } } });
+  check('PF-1 a provider 429 insufficient_quota is classified provider_quota_exhausted, not a rate limit',
+    pf1.result.status === 429 && pf1.result.cause === 'provider_quota_exhausted'
+    && pf1.result.upstream === 429,
+    JSON.stringify({ s: pf1.result.status, cause: pf1.result.cause, upstream: pf1.result.upstream }));
+  check('PF-2 an exhausted monthly quota is reported NON-retryable, so no surface can offer a retry that cannot succeed',
+    pf1.result.retryable === false, JSON.stringify({ retryable: pf1.result.retryable, cause: pf1.result.cause }));
+
+  // PF-3/4: a reset date is copied only when the provider stated it in a field, never invented.
+  const pf3 = await pfArm('reset-stated', { script: { status: 429, json: { error: { code: 'insufficient_quota', reset_at: '2027-01-01T00:00:00Z' } } } });
+  check('PF-3 a reset date the provider actually supplied is forwarded, and forwarded verbatim (not re-formatted)',
+    pf3.result.cause === 'provider_quota_exhausted' && pf3.result.resetAt === '2027-01-01T00:00:00Z',
+    JSON.stringify({ resetAt: pf3.result.resetAt }));
+  const pf3b = await pfArm('reset-dateonly', { script: { status: 429, json: { error: { code: 'insufficient_quota', reset_at: '2027-01-15' } } } });
+  check('PF-3b a bare reset DATE stays a bare date; the relay does not invent a time or a timezone for it',
+    pf3b.result.resetAt === '2027-01-15', JSON.stringify({ resetAt: pf3b.result.resetAt }));
+  const pf4 = await pfArm('reset-prose', { script: { status: 429, json: { error: { code: 'insufficient_quota', reset_at: 'next month or so', message: PF_MSG } } } });
+  check('PF-4 an unparseable reset value is OMITTED outright; no date is invented and none inferred from prose',
+    pf4.result.cause === 'provider_quota_exhausted' && pf4.result.resetAt === null
+    && !Object.keys(pf4.result.body ?? {}).includes('resetAt'),
+    JSON.stringify({ resetAt: pf4.result.resetAt, keys: Object.keys(pf4.result.body ?? {}).sort().join(',') }));
+  const pf4b = await pfArm('reset-absent', { script: { status: 429, json: { error: { code: 'insufficient_quota' } } } });
+  check('PF-4b with no reset field at all the body carries no resetAt key — the UI is never handed a date to show',
+    !Object.keys(pf4b.result.body ?? {}).includes('resetAt'),
+    JSON.stringify(Object.keys(pf4b.result.body ?? {}).sort().join(',')));
+
+  // PF-5/6: the OTHER 429. Same status, opposite instruction.
+  const pf5 = await pfArm('throttle', { script: { status: 429, json: { error: { code: 'rate_limit_exceeded', message: PF_MSG } }, headers: { 'retry-after': '7' } } });
+  check('PF-5 a same-status throttle is a DIFFERENT cause from quota and stays retryable',
+    pf5.result.cause === 'provider_rate_limited' && pf5.result.retryable === true
+    && pf5.result.cause !== pf1.result.cause,
+    JSON.stringify({ cause: pf5.result.cause, retryable: pf5.result.retryable }));
+  check('PF-6 a valid numeric Retry-After survives as both a response header and a body field',
+    pf5.result.seconds === 7 && pf5.result.retryAfter === '7',
+    JSON.stringify({ body: pf5.result.seconds, header: pf5.result.retryAfter }));
+  // A 429 with no code at all stays a throttle — the pre-existing behaviour, deliberately preserved
+  // and now STATED, because "unknown status code means retryable" would be the wrong generalisation.
+  const pfBare = await pfArm('throttle-bare', { script: { status: 429, json: { error: { message: PF_MSG } } } });
+  check('PF-6b a bare 429 with no machine code stays a throttle (documented assumption, unchanged by this repair)',
+    pfBare.result.cause === 'provider_rate_limited' && pfBare.result.retryable === true,
+    JSON.stringify({ cause: pfBare.result.cause }));
+  // The prose-only case is the boundary of the no-scrubber rule: prose NEVER decides.
+  const pfProse = await pfArm('quota-prose-only', { script: { status: 429, json: { error: { message: 'You have exhausted your monthly token plan quota (insufficient_quota)' } } } });
+  check('PF-6c quota wording inside a MESSAGE does not mint the quota cause — only a code token decides (no format-matching)',
+    pfProse.result.cause === 'provider_rate_limited',
+    JSON.stringify({ cause: pfProse.result.cause }));
+  // A quota code arriving on a NON-429 status is still quota: the code outranks the status.
+  const pf403 = await pfArm('quota-on-403', { script: { status: 403, json: { error: { code: 'quota_exceeded' } } } });
+  check('PF-6d a quota code on a non-429 status is still quota — the cause is not derived from the status',
+    pf403.result.status === 403 && pf403.result.cause === 'provider_quota_exhausted' && pf403.result.upstream === 403,
+    JSON.stringify({ s: pf403.result.status, cause: pf403.result.cause, upstream: pf403.result.upstream }));
+  // DashScope's dotted code shape.
+  const pfdot = await pfArm('quota-dotted', { script: { status: 429, json: { code: 'Throttling.AllocationQuota', message: PF_MSG } } });
+  check('PF-6e a dotted provider code (Throttling.AllocationQuota) is matched as a token, not split on the dot',
+    pfdot.result.cause === 'provider_quota_exhausted', JSON.stringify({ cause: pfdot.result.cause }));
+
+  // PF-7..11: the remaining required distinctions.
+  const pf7 = await pfArm('credential', { script: { status: 401, json: { error: { code: 'invalid_api_key', message: PF_MSG } } } });
+  check('PF-7 a rejected credential is a credential fault, not an outage, and is not retryable',
+    pf7.result.status === 401 && pf7.result.cause === 'provider_credential_invalid' && pf7.result.retryable === false,
+    JSON.stringify({ s: pf7.result.status, cause: pf7.result.cause }));
+  const pf7b = await pfArm('credential-403', { script: { status: 403, json: { error: { message: PF_MSG } } } });
+  check('PF-7b a bare 403 from the provider is a credential fault (expired key), not an availability fault',
+    pf7b.result.cause === 'provider_credential_invalid' && pf7b.result.retryable === false,
+    JSON.stringify({ cause: pf7b.result.cause }));
+  const pf8 = await pfArm('model', { script: { status: 404, json: { error: { code: 'model_not_found' } } } });
+  check('PF-8 an unknown model is a model fault',
+    pf8.result.cause === 'provider_model_unsupported' && pf8.result.retryable === false,
+    JSON.stringify({ cause: pf8.result.cause }));
+  const pf8b = await pfArm('config', { script: { status: 400, json: { error: { code: 'unsupported_parameter' } } } });
+  check('PF-8b an unsupported parameter is a configuration fault, distinct from a model fault',
+    pf8b.result.cause === 'provider_configuration_unsupported' && pf8b.result.retryable === false,
+    JSON.stringify({ cause: pf8b.result.cause }));
+  const pf9 = await pfArm('outage', { script: { status: 503, json: { error: { code: 'ServiceUnavailable' } } } });
+  check('PF-9 a provider outage is named as unavailable and left retryable',
+    pf9.result.status === 503 && pf9.result.cause === 'provider_unavailable' && pf9.result.retryable === true,
+    JSON.stringify({ s: pf9.result.status, cause: pf9.result.cause }));
+  const pf9b = await pfArm('timeout', { script: { status: 408, json: {} } });
+  check('PF-9b a provider-side 408 is named a timeout, distinct from an outage',
+    pf9b.result.cause === 'provider_timeout' && pf9b.result.retryable === true,
+    JSON.stringify({ cause: pf9b.result.cause }));
+  const pf10 = await pfArm('unclassified', { script: { status: 418, json: { unexpected: true } } });
+  check('PF-10 an unclassified refusal is named unknown and is NOT advertised as retryable',
+    pf10.result.status === 418 && pf10.result.cause === 'provider_failure_unknown' && pf10.result.retryable === false,
+    JSON.stringify({ s: pf10.result.status, cause: pf10.result.cause, retryable: pf10.result.retryable }));
+  const pf11 = await pfArm('transport', { script: { throws: 'fetch failed' } });
+  check('PF-11 a request that never received a response is an availability fault, not a credential or quota fault',
+    pf11.result.status === 502 && pf11.result.body?.code === 'UPSTREAM_ERROR' && pf11.result.cause === 'provider_unavailable',
+    JSON.stringify({ s: pf11.result.status, code: pf11.result.body?.code, cause: pf11.result.cause }));
+
+  // PF-12: the leak arm. The old body forwarded `details: result.body` verbatim.
+  check('PF-12 no provider prose or key material is forwarded: no message text, no details field, no auth echo',
+    !pf1.result.text.includes(PF_MSG) && !pf1.result.text.includes(GK)
+    && !Object.keys(pf1.result.body ?? {}).includes('details')
+    && !/authorization|bearer/i.test(pf1.result.text),
+    pf1.result.text.slice(0, 150));
+  const pf12b = await pfArm('leak-503', { script: { status: 503, json: { error: { code: 'ServiceUnavailable', message: PF_MSG, request_id: 'req-999', account: 'acct-label' } } } });
+  check('PF-12b the same holds for a 5xx body carrying an account label and a request id — nothing is passed through',
+    !pf12b.result.text.includes(PF_MSG) && !pf12b.result.text.includes('acct-label')
+    && !pf12b.result.text.includes('req-999'),
+    pf12b.result.text.slice(0, 150));
+  /* The model-discovery branch is the OTHER place the old code forwarded `details: result.body`, and
+     it is only reachable on the OpenAI path (Alibaba answers from a local list). Driven as a personal
+     call so the System provider-mismatch guard is not what the arm is actually measuring. */
+  setAiSource('101', 'user');
+  const pf12c = await pfCall({
+    path: '/ai/models', method: 'POST', provider: 'openai', model: 'gpt-4o-mini',
+    extra: { encryptedApiKey: enc(PERSONAL) },
+    script: { status: 429, json: { error: { code: 'insufficient_quota', message: PF_MSG } } }
+  });
+  setAiSource('101', 'system');
+  check('PF-12c /ai/models failures are normalised by the same function and forward no provider document',
+    pf12c.status === 429 && pf12c.cause === 'provider_quota_exhausted'
+    && !pf12c.text.includes(PF_MSG) && !Object.keys(pf12c.body ?? {}).includes('details'),
+    pf12c.text.slice(0, 120));
+
+  /* PF-13 MONEY AND CAUSE ARE INDEPENDENT. Whether a call is billed is settled by reserveAiCall
+     BEFORE the provider is contacted and is never revisited by the classifier after it. Proving that
+     here rather than asserting a number: if a later change ever made one cause cheaper or dearer,
+     the equality breaks even if the absolute policy moves. The success arm is the positive control —
+     it proves the counter is live in this scenario, so the equality below cannot be 0==0==0==0 by
+     the section having billed nothing at all. */
+  const pf13ok = await pfArm('bill-success');
+  const pf13q = await pfArm('bill-quota', { script: { status: 429, json: { error: { code: 'insufficient_quota' } } } });
+  const pf13r = await pfArm('bill-rate', { script: { status: 429, json: { error: { code: 'rate_limit_exceeded' } } } });
+  const pf13u = await pfArm('bill-unknown', { script: { status: 418, json: {} } });
+  check('PF-13 a dispatched successful call is billed exactly one unit (the positive control)',
+    pf13ok.result.status === 200 && pf13ok.charged === 1,
+    JSON.stringify({ s: pf13ok.result.status, charged: pf13ok.charged }));
+  check('PF-14 the cause a refusal carries never changes what it costs: quota, throttle and unknown bill identically',
+    pf13q.charged === pf13r.charged && pf13r.charged === pf13u.charged
+    && pf13q.result.cause !== pf13r.result.cause,
+    JSON.stringify({ quota: pf13q.charged, rate: pf13r.charged, unknown: pf13u.charged }));
+
+  // ── provider health: configured != healthy, scoped, and recoverable ──
+  const pf15 = await pfArm('status-quota', { script: { status: 429, json: { error: { code: 'insufficient_quota', reset_at: '2027-02-01T00:00:00Z' } } } });
+  check('PF-15 after a real exhausted-quota call, status distinguishes configured-available from a last-known provider failure',
+    pf15.status.body?.available === true && pf15.status.body?.configured === true
+    && pf15.status.body?.providerHealth?.state === 'last_provider_failure'
+    && pf15.status.body?.providerHealth?.cause === 'provider_quota_exhausted'
+    && pf15.status.body?.providerHealth?.retryable === false
+    && pf15.status.body?.providerHealth?.resetAt === '2027-02-01T00:00:00Z',
+    JSON.stringify(pf15.status.body?.providerHealth));
+  check('PF-16 the player-facing status never names a credential, an account or a stored key',
+    !JSON.stringify(pf15.status.body).includes(GK) && !JSON.stringify(pf15.status.body).includes('credential_id')
+    && !JSON.stringify(pf15.status.body).includes('"77"'),
+    JSON.stringify(Object.keys(pf15.status.body ?? {}).sort().join(',')));
+
+  const pf17 = await pfStatus('tutor');
+  check('PF-17 a Gameplay quota exhaustion does NOT mark the Tutor configuration unhealthy',
+    pf17.body?.providerHealth?.state === 'not_observed',
+    JSON.stringify({ tutor: pf17.body?.providerHealth, gameplay: pf15.status.body?.providerHealth?.state }));
+  const pf18 = await pfArm('tutor-fail', { usage: 'tutor', script: { status: 429, json: { error: { code: 'insufficient_quota' } } } });
+  const pf18g = await pfStatus('gameplay');
+  check('PF-18 the converse direction: a Tutor failure marks Tutor only and leaves Gameplay unobserved',
+    pf18.status.body?.providerHealth?.state === 'last_provider_failure'
+    && pf18.status.body?.usage === 'tutor'
+    && pf18g.body?.providerHealth?.state === 'not_observed',
+    JSON.stringify({ tutor: pf18.status.body?.providerHealth?.state, gameplay: pf18g.body?.providerHealth?.state }));
+
+  /* PF-19 The two causes must remain distinguishable THROUGH the health view as well, because this is
+     the field the availability affordance branches on: a throttle must not be published as a quota
+     exhaustion, or the app tells every player the plan is out of tokens because one request was early. */
+  const pf19 = await pfArm('status-rate', { script: { status: 429, json: { error: { code: 'rate_limit_exceeded' } }, headers: { 'retry-after': '3' } } });
+  check('PF-19 a throttle is published as a retryable last failure, never as a quota exhaustion',
+    pf19.status.body?.providerHealth?.state === 'last_provider_failure'
+    && pf19.status.body?.providerHealth?.cause === 'provider_rate_limited'
+    && pf19.status.body?.providerHealth?.retryable === true
+    && !('resetAt' in pf19.status.body.providerHealth),
+    JSON.stringify(pf19.status.body?.providerHealth));
+
+  // Recovery, both routes: a later success, and a configuration save.
+  const pf20 = await pfArm('recover-call', { script: { status: 429, json: { error: { code: 'insufficient_quota' } } } });
+  await pfCall({ usage: 'gameplay', model: pf20.model });
+  const pf20status = await pfStatus('gameplay');
+  check('PF-20 a later successful call clears the last-known failure (one red never blacklists a configuration)',
+    pf20.status.body?.providerHealth?.state === 'last_provider_failure' && pf20status.body?.providerHealth?.state === 'not_observed',
+    JSON.stringify({ before: pf20.status.body?.providerHealth?.state, after: pf20status.body?.providerHealth?.state }));
+
+  /* PF-21 The save deliberately does NOT change provider or model. If it did, the read-back would
+     miss the stored entry on the model alone and the arm would pass without the save-clear ever
+     running — which is exactly what the first draft of this arm did. Saving only `enabled` leaves the
+     usage+provider+model triple intact, so the ONLY thing that can report `not_observed` here is
+     `clearSystemAiProviderHealth`. */
+  const pf21 = await pfArm('recover-save', { script: { status: 401, json: { error: { code: 'invalid_api_key' } } } });
+  const pf21save = await fetch(`${B}/ai/system-config`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', Authorization: 'Bearer tok-admin' },
+    body: JSON.stringify({ usage: 'gameplay', enabled: 1 })
+  });
+  const pf21body = await pf21save.json().catch(() => null);
+  const pf21status = await pfStatus('gameplay');
+  check('PF-21 saving a configuration change clears that usage provider health, so a fix is visible immediately',
+    pf21.status.body?.providerHealth?.state === 'last_provider_failure'
+    && pf21save.status === 200 && pf21body?.success === true
+    && pf21status.body?.model === pf21.model
+    && pf21status.body?.providerHealth?.state === 'not_observed',
+    JSON.stringify({ save: pf21save.status, saveErr: pf21body?.error ?? pf21body?.category ?? null, sameModel: pf21status.body?.model === pf21.model, before: pf21.status.body?.providerHealth?.state, after: pf21status.body?.providerHealth?.state }));
+
+  /* PF-22 A personal key belongs to ONE account. The scenario makes only a personal call on a model
+     no System call has ever used, so a non-empty shared health here can only mean the personal outcome
+     leaked into a route every player reads. */
+  const pf22 = await pfArm('personal-isolation', {
+    aiSource: 'user',
+    script: { status: 429, json: { error: { code: 'insufficient_quota' } } },
+    extra: { encryptedApiKey: enc(PERSONAL), baseUrl }
+  });
+  const pf22status = await pfStatus('gameplay');
+  setAiSource('101', 'system');
+  check('PF-22 a personal-key quota failure is classified the same for its own account but never enters shared system health',
+    pf22.result.cause === 'provider_quota_exhausted' && pf22.result.status === 429
+    && pf22status.body?.providerHealth?.state === 'not_observed',
+    JSON.stringify({ personal: pf22.result.cause, shared: pf22status.body?.providerHealth }));
+
+  // The admin connection test: the grounding line (status-only classification) must be gone.
+  const pf23 = await pfArm('admin-test');
+  providerScript = { status: 429, json: { error: { code: 'insufficient_quota', message: PF_MSG } } };
+  const pf23res = await fetch(`${B}/ai/system-credentials/test`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', Authorization: 'Bearer tok-admin' },
+    body: JSON.stringify({ usage: 'gameplay' })
+  });
+  const pf23body = await pf23res.json().catch(() => null);
+  check('PF-23 the connection test no longer classifies a 429 by status alone: quota survives as quota, non-retryable',
+    pf23body?.category === 'provider_quota_exhausted' && pf23body?.cause === 'provider_quota_exhausted'
+    && pf23body?.retryable === false,
+    JSON.stringify({ s: pf23res.status, category: pf23body?.category, retryable: pf23body?.retryable }));
+  check('PF-24 the test stamp carries the cause forward, and no provider prose is forwarded either',
+    pf23body?.connectionTest?.cause === 'provider_quota_exhausted'
+    && pf23body?.connectionTest?.retryable === false
+    && !JSON.stringify(pf23body).includes(PF_MSG),
+    JSON.stringify(pf23body?.connectionTest));
+
+  /* PF-26 The credential dimension of the scope, observed where it is actually available — the admin
+     route, which may name a credential. The player route deliberately reads NO credential table, so
+     it cannot be credential-scoped, and the comment on `systemAiHealthViewFor` says so instead of
+     claiming a property it does not have. Here the configuration is repointed at a DIFFERENT stored
+     credential without touching provider or model, so the only thing that changes is the credential,
+     and a verdict recorded against the old one must not follow the new one. */
+  const pf26 = await pfArm('cred-scope');
+  await pfCall({ usage: 'gameplay', model: pf26.model, script: { status: 429, json: { error: { code: 'invalid_api_key' } } } });
+  const pf26adminBefore = await fetch(`${B}/ai/system-config?usage=gameplay`, { headers: { Authorization: 'Bearer tok-admin' } });
+  const pf26before = await pf26adminBefore.json().catch(() => null);
+  const gpRow = ncb.rows.system_ai_config.find((r) => r.usage_scope === 'gameplay');
+  const originalCred = gpRow.credential_id;
+  gpRow.credential_id = '78';
+  const pf26adminAfter = await fetch(`${B}/ai/system-config?usage=gameplay`, { headers: { Authorization: 'Bearer tok-admin' } });
+  const pf26after = await pf26adminAfter.json().catch(() => null);
+  gpRow.credential_id = originalCred;
+  check('PF-26 the admin health view is credential-scoped: a failure recorded on one credential does not follow a repointed configuration',
+    pf26before?.providerHealth?.state === 'last_provider_failure'
+    && pf26after?.providerHealth?.state === 'not_observed'
+    && pf26before?.provider === pf26after?.provider && pf26before?.model === pf26after?.model,
+    JSON.stringify({ before: pf26before?.providerHealth?.state, after: pf26after?.providerHealth?.state, sameProvider: pf26before?.provider === pf26after?.provider, sameModel: pf26before?.model === pf26after?.model }));
+
+  providerScript = null;
+  seedUse();
+  setAiSource('101', 'system');
+  delete process.env.SYSTEM_AI_REQUIRED;
 }
+
+
+
+
 
 /* The privilege boundary, censused over the append-only run record rather than a scenario window.
    `ncb.requests` is emptied by every `seed()`, so an arm that reads it at the end describes only the
