@@ -224,7 +224,7 @@ export function validateTournamentBoards(boards) {
   return { valid: true, reason: null };
 }
 
-/** The thirteen endpoints, as the client calls them. */
+/** The fourteen endpoints, as the client calls them. */
 export const TOURNAMENT_ENDPOINTS = Object.freeze({
   listTournaments: { method: 'GET', path: '/tournaments' },
   createTournament: { method: 'POST', path: '/tournaments' },
@@ -240,8 +240,51 @@ export const TOURNAMENT_ENDPOINTS = Object.freeze({
   recordAttempt: { method: 'POST', path: '/tournaments/{tournamentId}/attempts' },
   // Added 2026-12-01: participant and completion info. `manage` in the client's copy of the guard
   // table — a roster of who played how far is management information, not a member read.
-  listParticipants: { method: 'GET', path: '/tournaments/{tournamentId}/participants' }
+  listParticipants: { method: 'GET', path: '/tournaments/{tournamentId}/participants' },
+  /* Added 2026-12-03 (owner decision item 3): the AUTHORIZED ADMINISTRATIVE PREVIEW of a draft. Its
+   * guard is `preview`, not `play`, because the two axes have different populations by design: a club
+   * MEMBER may play a published set and may never preview a draft one, while an ADMIN of the owning
+   * club may preview a draft and may never file an attempt into one. The route starts a board and
+   * WRITES NOTHING — no attempt row, therefore no standing, no eligibility fact, no library link. */
+  previewBoard: { method: 'POST', path: '/tournaments/{tournamentId}/preview/boards/{boardNumber}/start' }
 });
+
+/*
+ * THE PREVIEW DECISION, as the contract states it. Composed FROM `resolveTournamentAccess` rather than
+ * folded into it: the access rule is the frozen play/read/manage truth table, and the preview axis is a
+ * separate question with a separate answer, so the two implementations can still be compared like for
+ * like over the same matrix.
+ *
+ *   · authorized previewer  = whoever MANAGES the row (private: its owner; club: an admin of the owning
+ *                             club, or a system admin acting for it; public: the system admin), AND the
+ *                             stored `status` is `draft`.
+ *   · everyone else, and every non-existent or ownerless row, is ONE answer: `preview_not_authorized`.
+ *     A caller who is not an authorized previewer must not learn whether the target exists.
+ *   · an authorized manager of a NON-draft row gets the narrower `preview_requires_draft` — they can
+ *     already read that row's status, so naming it discloses nothing.
+ *   · identity is the session. There is no field through which a caller declares a preview.
+ */
+export function authorizeTournamentPreview({ row = null, session = null, membership = null } = {}) {
+  const userId = idToString(session?.userId);
+  if (userId === '') return { allow: false, reason: 'authentication_required', status: 401 };
+  const access = resolveTournamentAccess({ row, session, membership });
+  if (!access.manage) return { allow: false, reason: 'preview_not_authorized', status: 403, collapsed: true };
+  if (String(row?.status ?? '') !== 'draft') return { allow: false, reason: 'preview_requires_draft', status: 409 };
+  return { allow: true, scope: { ...access, preview: true, persisted: false, attemptWrite: false } };
+}
+
+/**
+ * The publication state an attempt row requires, as the contract states it (owner decision item 3,
+ * second half). An attempt is a COMPETITIVE fact and standings are counted from it, so a DRAFT has no
+ * legitimate attempt row at all — review is what `previewBoard` is for, and it writes nothing. This is
+ * exported so the client and the server can be measured against the SAME sentence rather than two
+ * paraphrases of it.
+ */
+export function attemptWriteRequiresPublished({ row = null } = {}) {
+  return String(row?.status ?? '') === 'published'
+    ? { allow: true, reason: null }
+    : { allow: false, reason: 'tournament_not_published' };
+}
 
 /**
  * What the client may SEND. No operation carries an owner, a player, a role or an admin flag: the
@@ -260,6 +303,10 @@ export const TOURNAMENT_BODY_FIELDS = Object.freeze({
   startBoard: { query: [], body: ['original_seat'] },
   listAttempts: { query: ['board_number', 'page', 'limit'], body: [] },
   recordAttempt: { query: [], body: ['board_number', 'original_seat', 'recorded_hand_id'] },
+  // One field, the seat — the same the real start takes. Note what is NOT here: `preview`, `score`,
+  // `user_id`, `competitive_eligible`. Preview is a property of the route and of the stored row, never a
+  // claim in the body, so a client cannot ask for a privilege and cannot file a result.
+  previewBoard: { query: [], body: ['original_seat'] },
   listParticipants: { query: [], body: [] }
 });
 
@@ -282,7 +329,7 @@ export const TOURNAMENT_GATEWAY_REASONS = Object.freeze([
   'invalid_club_id', 'invalid_dealer', 'invalid_description', 'invalid_name', 'invalid_original_seat',
   'invalid_recorded_hand_id', 'invalid_status', 'invalid_visibility', 'invalid_vulnerability', 'no_boards',
   'not_a_club_admin', 'not_a_club_member', 'not_found', 'not_tournament_owner', 'owner_only',
-  'publish_refused_unverified', 'super_admin_required', 'too_many_boards', 'tournament_name_mismatch',
+  'publish_refused_unverified', 'preview_not_authorized', 'preview_requires_draft', 'super_admin_required', 'too_many_boards', 'tournament_name_mismatch',
   'tournament_not_found', 'tournament_not_published', 'unauthorized', 'write_unverified'
 ]);
 

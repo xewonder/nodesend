@@ -111,6 +111,12 @@ const TOURNAMENT_BODY_FIELDS = Object.freeze({
   startBoard: { query: [], body: ['original_seat'] },
   listAttempts: { query: ['board_number', 'page', 'limit'], body: [] },
   recordAttempt: { query: [], body: ['board_number', 'original_seat', 'recorded_hand_id'] },
+  // ADMINISTRATIVE PREVIEW (owner decision item 3, 2026-12-03). One field, the seat — the same single
+  // field the real start takes. What is DELIBERATELY ABSENT is any way to declare a preview, a score,
+  // a player or an eligibility flag: preview is a property of the ROUTE and of the STORED row, never a
+  // claim in the body. A body field named `preview` would be a caller asserting a privilege, which is
+  // the one thing no route in this file accepts.
+  previewBoard: { query: [], body: ['original_seat'] },
   // Participant COMPLETION facts, for the management screen. Query- and body-free by construction:
   // the tournament is the path target, the attempts are read from storage, and nothing a caller
   // sends can name a player — the same rule every other route enforces.
@@ -134,6 +140,12 @@ const TOURNAMENT_ROUTES = Object.freeze([
   { op: 'unpublish', method: 'POST', path: '/tournaments/:tournamentId/unpublish', guard: 'manage', ownerFromStore: true },
   { op: 'deleteTournament', method: 'DELETE', path: '/tournaments/:tournamentId', guard: 'manage', ownerFromStore: true },
   { op: 'startBoard', method: 'POST', path: '/tournaments/:tournamentId/boards/:boardNumber/start', guard: 'play', ownerFromStore: true },
+  // Fourteenth route (owner decision item 3, 2026-12-03): the AUTHORIZED ADMINISTRATIVE PREVIEW of a
+  // DRAFT set. `preview` is its own guard rather than `play` because the two axes have different
+  // answers by design — a club MEMBER may play a published set and may never preview a draft one,
+  // while an ADMIN of the owning club may preview a draft and may never file an attempt into one.
+  // `ownerFromStore: true` because the draft/published decision is read from the row, never sent.
+  { op: 'previewBoard', method: 'POST', path: '/tournaments/:tournamentId/preview/boards/:boardNumber/start', guard: 'preview', ownerFromStore: true },
   { op: 'listAttempts', method: 'GET', path: '/tournaments/:tournamentId/attempts', guard: 'self', ownerFromStore: true },
   { op: 'recordAttempt', method: 'POST', path: '/tournaments/:tournamentId/attempts', guard: 'self', ownerFromStore: true },
   // Thirteenth route (2026-12-01): the participant-and-completion read the admin lifecycle asks
@@ -156,6 +168,14 @@ const TOURNAMENT_STORE_METHOD_FOR = Object.freeze({
   unpublish: 'setStatus',
   deleteTournament: 'deleteTournament',
   startBoard: 'getBoard',
+  // PREVIEW READS THE SAME BOARD ROW THE PLAY ROUTE READS, AND NOTHING ELSE. This is the load-bearing
+  // line of the isolation design: the store method the preview operation is allowed to call is a
+  // READ (`getBoard`), and `recordAttempt` — the only write that can create a standing, an
+  // eligibility fact or a library link — is not reachable from it. There is no preview-shaped write
+  // method, no preview flag passed into a write, and no branch inside a write that behaves
+  // differently for a previewer. The row does not exist, so nothing downstream can forget to filter
+  // it out.
+  previewBoard: 'getBoard',
   listAttempts: 'listAttempts',
   recordAttempt: 'recordAttempt',
   listParticipants: 'listParticipants'
@@ -415,6 +435,54 @@ function authorizeVisibilityTarget({ row = null, target = null, targetClubId = n
 }
 
 /*
+ * THE PREVIEW DECISION — owner decision item 3 (2026-12-03), stated as a pure predicate.
+ *
+ * WHAT IT GRANTS: an administrator may open a board of a set they MANAGE while that set is still in
+ * DRAFT, and play it, in a mode that writes nothing. WHAT IT DOES NOT GRANT: it never grants an
+ * attempt row, a standing, an eligibility fact or a library link, because there is no write on this
+ * path at all (`TOURNAMENT_STORE_METHOD_FOR.previewBoard = 'getBoard'`).
+ *
+ * WHY THE AUTHORITY IS `manage` AND NOT `play`. The two axes answer different questions. `play` is
+ * "this person may compete in this set", and it is deliberately granted to a club MEMBER for a
+ * published set — a member must not be able to file a preview into a draft they cannot even list.
+ * `manage` is "this person owns this lifecycle decision", which is exactly the population the owner
+ * authorized: the importer of a private draft, an admin OF THE OWNING CLUB for a club draft, the
+ * BridgeMind Admin for a public draft. It is derived from the session, the `system_admins` verdict and
+ * the approved club membership, all read from storage — never from a body field.
+ *
+ * WHY THE DRAFT TEST IS HERE AND NOT INSIDE `resolveTournamentAccess`. That function is NodeSend's
+ * copy of the frozen client contract, and `verify-tournaments-gateway.mjs` section 12 compares the two
+ * implementations over an exhaustive truth table. Widening or narrowing it to carry a preview axis
+ * would force the browser's contract to change meaning for a rule no player ever sees. The preview
+ * axis is therefore a SEPARATE predicate composed FROM the access rule's `manage` answer, so the
+ * differential keeps comparing like with like and the new rule is still one function with one truth
+ * table, not a special case smeared across the router.
+ *
+ * WHY A MISSING ROW AND A FOREIGN ROW ARE THE SAME ANSWER. `refuseIdentityFieldsIn` and 404
+ * `tournament_not_found` both disclose that an id exists, and `verify-club-attempt-provenance.mjs` H9
+ * records that the attempts relay is already an existence oracle over tournaments today — a residual
+ * this feature must not extend. So every caller who is not an authorized previewer — no row, a row
+ * they cannot manage, a foreign private row, an ownerless club row — receives the identical 403
+ * `preview_not_authorized` with identical bytes, and the copy names the RULE rather than the state of
+ * the target. Only a caller who already manages the row (and can therefore read its `status` on the
+ * list and detail routes anyway) gets the narrower 409 `preview_requires_draft`.
+ */
+function authorizeTournamentPreview({ row = null, session = null, membership = null } = {}) {
+  const userId = session?.userId == null ? '' : String(session.userId).trim();
+  if (userId === '') {
+    return { allow: false, reason: 'authentication_required', status: 401 };
+  }
+  const access = resolveTournamentAccess({ row, session, membership });
+  if (!access.manage) {
+    return { allow: false, reason: 'preview_not_authorized', status: 403, collapsed: true };
+  }
+  if (String(row?.status ?? '') !== 'draft') {
+    return { allow: false, reason: 'preview_requires_draft', status: 409 };
+  }
+  return { allow: true, scope: { ...access, preview: true, persisted: false, attemptWrite: false } };
+}
+
+/*
  * THE AUTHORITY DECISION FOR ONE REQUEST — pure, no I/O. The router calls it after resolving the session,
  * the membership bridge, the super-admin grant and the stored row; a test calls it directly with a fake
  * identity and a fake row and no database.
@@ -507,9 +575,34 @@ function authorizeTournamentOperation({
       // a published set's attempts and must still be able to play it, which they can — but a row that
       // claims somebody played a board they may not touch would be a write wearing a read's permission.
       const access = resolveTournamentAccess({ row, session: identity, membership });
-      return access.play
-        ? { allow: true, scope: { ...access, userId: identity.userId } }
-        : refuse(access.reason ?? 'owner_only', 403);
+      if (!access.play) return refuse(access.reason ?? 'owner_only', 403);
+      /* AN ATTEMPT ROW IS A COMPETITIVE FACT, SO IT REQUIRES A COMPETITIVE TARGET (owner decision
+       * item 3, 2026-12-03). This is the second half of the preview isolation, and it is the half that
+       * makes the first half more than a routing accident.
+       *
+       * Before this line, `resolveTournamentAccess` granted the ADMIN branches `play: true` on a DRAFT
+       * — deliberately, so a set could be reviewed before publication — and the attempt route checked
+       * nothing else. The consequence, measured rather than imagined (arm `A9b` of
+       * `verify-tournaments-integration.mjs` at `011b252`): an admin playing a draft board filed a real
+       * row into `tournament_attempts`, and because standings are completion-based over exactly those
+       * rows, a test play entered the roster, the participant counts and the completion percentage of a
+       * set that was not open yet. Preview mode without this line would have been a safe door next to an
+       * unsafe one, and a client bug would pick the unsafe one.
+       *
+       * So the persistent write path now requires `status = 'published'`, read FROM STORAGE, and the
+       * review need is served by `previewBoard`, which writes nothing. The refusal name is the one the
+       * member branch already produced (`tournament_not_published`, 403, arms `A9a`/`9k`), so this
+       * narrows WHO may file an attempt on a draft without changing WHAT that refusal looks like — no
+       * new oracle, no new vocabulary, and a caller who was refused before is refused identically. */
+      if (String(row?.status ?? '') !== 'published') return refuse('tournament_not_published', 403);
+      return { allow: true, scope: { ...access, userId: identity.userId } };
+    }
+
+    case 'previewBoard': {
+      const decision = authorizeTournamentPreview({ row, session: identity, membership });
+      return decision.allow
+        ? { allow: true, scope: decision.scope }
+        : refuse(decision.reason, decision.status);
     }
 
     default:
@@ -529,6 +622,30 @@ function refuse(reason, status) {
   return { status, body: { error: reason, detail: TOURNAMENT_REFUSAL_COPY[reason] ?? `This tournament route refused the request (${reason}).` } };
 }
 
+/*
+ * The preview denial, as a value rather than a literal, so the two places that must answer it — the
+ * authority decision (`refuse('preview_not_authorized', 403)`) and the router's replacement for the
+ * storage 404 (`missingTarget`) — cannot drift into two different byte sequences. They were written to
+ * be one answer; an arm proves they are, and a hand-typed second copy is how that breaks.
+ */
+function previewDeniedBody() {
+  return { error: 'preview_not_authorized', detail: TOURNAMENT_REFUSAL_COPY.preview_not_authorized };
+}
+
+/*
+ * WHAT A PREVIEW DECLARES IT DOES NOT DO, as data in the answer. The four keys are the four things the
+ * owner's decision item 3 names, and they are printed on every successful preview so a client — and a
+ * future reader of a HAR — can see the claim the route is making about itself at the moment it makes
+ * it. They are CONSTANTS, not computed: a preview never writes, so there is nothing to measure, and a
+ * field that could be set to something else by a code path would be a promise with a branch in it.
+ */
+const TOURNAMENT_PREVIEW_EFFECTS = Object.freeze({
+  attempt_rows: 'none',
+  standings: 'none',
+  competitive_eligibility: 'none',
+  community_results: 'none'
+});
+
 const TOURNAMENT_REFUSAL_COPY = Object.freeze({
   owner_only: 'Only the account that imported a private tournament may see it.',
   not_tournament_owner: 'Only the account that imported this tournament may do that to it.',
@@ -538,7 +655,17 @@ const TOURNAMENT_REFUSAL_COPY = Object.freeze({
   club_required: 'This tournament is marked club-visible but names no club.',
   club_inactive: 'That club is not active.',
   club_scope_mismatch: 'This tournament belongs to a different club.',
-  tournament_not_published: 'This tournament is not published yet.'
+  tournament_not_published: 'This tournament is not published yet.',
+  /* CONSTANT COPY, on purpose. `preview_not_authorized` is the single answer for a target that does not
+     exist, a target the caller cannot manage, a foreign private row and an ownerless club row, so the
+     sentence must not describe the TARGET — it describes the RULE, and it names both halves of the rule
+     without ever claiming which half the caller failed. Anything narrower ("no such tournament", "that
+     one is published") would rebuild exactly the existence oracle `verify-club-attempt-provenance.mjs` H9
+     records as a residual on the attempts route. No identifier, no column name, no state assertion. */
+  preview_not_authorized: 'Administrative preview is granted to an administrator of a tournament and only while that tournament is in draft; it is derived from the session and from stored state, never from a request field. This preview was not granted and nothing was written.',
+  // Reachable only by a caller who already manages the row — the same caller who can read `status` on
+  // the detail and list routes — so naming the state discloses nothing the authority did not already hold.
+  preview_requires_draft: 'Preview is for a tournament still in draft. A published set is played for real, not previewed.'
 });
 
 // ── field-level validation ──────────────────────────────────────────────────
@@ -755,6 +882,12 @@ function validateTournamentInput(op, body = {}, { query = {}, maxBoards = MAX_TO
       return SEATS.includes(body.original_seat)
         ? { ok: true, value: { originalSeat: body.original_seat } }
         : badRequest(`original_seat must be one of ${SEATS.join(', ')}.`, 'invalid_original_seat');
+    // The preview takes exactly the field the real start takes, and validates it the same way. Two
+    // seats vocabularies would be two rules about where a player sat.
+    case 'previewBoard':
+      return SEATS.includes(body.original_seat)
+        ? { ok: true, value: { originalSeat: body.original_seat } }
+        : badRequest(`original_seat must be one of ${SEATS.join(', ')}.`, 'invalid_original_seat');
     case 'listAttempts': {
       if (query.board_number !== undefined && !isBoardNumber(query.board_number)) {
         return badRequest(`board_number must be 1-${MAX_BOARD_NUMBER_CHARS} characters.`, 'invalid_board_number');
@@ -827,6 +960,14 @@ const TOURNAMENT_STORE_ERROR_STATUS = Object.freeze({
   owner_only: 403, not_tournament_owner: 403, not_a_club_member: 403, not_a_club_admin: 403,
   super_admin_required: 403, club_required: 403, club_inactive: 403, club_scope_mismatch: 403,
   tournament_not_published: 403,
+  // The two preview answers. `preview_not_authorized` is 403 because it is a statement about the CALLER's
+  // standing, not about the target — and it is deliberately NOT 404, because a 404 here would confirm that
+  // the id exists while a 403 would deny authority, and that difference is the existence oracle this
+  // route was designed not to add (H9 records the attempts route already having one).
+  // `preview_requires_draft` is 409: the caller is authorized over this row and the row's own state is what
+  // conflicts with the request, the same shape as `duplicate_import` and `tournament_name_mismatch`.
+  preview_not_authorized: 403,
+  preview_requires_draft: 409,
   tournament_not_found: 404, board_not_found: 404, not_found: 404,
   bad_request: 400, invalid_visibility: 400, invalid_status: 400, invalid_club_id: 400,
   invalid_name: 400, invalid_board_number: 400, invalid_original_seat: 400,
@@ -933,7 +1074,7 @@ function createTournamentRouter({ store = null, authenticate, limits = {}, colum
    * STORE-derived row the path names, the membership bridge, the `system_admins` verdict, and the
    * authority decision. Returns the context, or null after having already answered the request.
    */
-  async function resolveContext(op, req, res, { tournamentId = null, boardNumber = null } = {}) {
+  async function resolveContext(op, req, res, { tournamentId = null, boardNumber = null, missingTarget = null } = {}) {
     const shape = validateTournamentRequestShape(op, { query: req.query, body: req.body ?? {} });
     if (shape) return void res.status(shape.status).json(shape.body);
 
@@ -980,6 +1121,13 @@ function createTournamentRouter({ store = null, authenticate, limits = {}, colum
           'club_store_unavailable');
       }
       if (!row) {
+        /* THE ONE ROUTE THAT MUST NOT SAY "NOT FOUND". A caller who is not an authorized previewer must
+         * not learn whether the id they named exists — that is precisely the existence oracle H9 of the
+         * club/attempt provenance gate records as the measured residual on the attempts route, and this
+         * feature was specified not to add a second one. `missingTarget` lets the preview route replace
+         * the storage-faithful 404 with its own constant 403 without changing what any other route
+         * answers. `null` for every operation that already has a storage-accurate answer. */
+        if (typeof missingTarget === 'function') return void missingTarget(res);
         return void res.status(404).json({ error: 'tournament_not_found', detail: 'The tournament was not found.' });
       }
     }
@@ -1257,6 +1405,98 @@ function createTournamentRouter({ store = null, authenticate, limits = {}, colum
       });
   });
 
+  /*
+   * THE AUTHORIZED ADMINISTRATIVE PREVIEW OF A DRAFT (owner decision item 3, 2026-12-03).
+   *
+   * WHAT THIS ROUTE IS FOR. An administrator reviewing a set before publishing it needs to play a board
+   * and see what the deal actually plays like. Until now the only way to do that was the real play path,
+   * whose consequence is a `tournament_attempts` row — and standings are completion-based over exactly
+   * those rows, so "test the set" and "compete in the set" were the same act. That was measured, not
+   * assumed, at `011b252` (arm `A9b`: an admin attempt on a draft returns 200 and writes a roster row).
+   * This route splits the two: review here, competition there.
+   *
+   * WHY IT IS ISOLATED BY CONSTRUCTION AND NOT BY A FILTER. Read the dispatch below: it calls
+   * `store.getBoard` and then builds an answer. There is no second call. `store` is the only writable
+   * object this router holds, and `TOURNAMENT_STORE_METHOD_FOR.previewBoard` names a READ (`getBoard`),
+   * which is the method the operation is REQUIRED to have before the request is dispatched at all — an
+   * adapter that does not implement `getBoard` answers 503 here exactly as it does on the real start
+   * route. To contaminate standings from this route, code would have to call a store method the operation
+   * does not name, and the gate asserts the named method IS a read.
+   *
+   * The consequence is stronger than "the write is skipped when preview is set": there is no `preview`
+   * parameter anywhere on the write path, no branch inside `recordAttempt` that behaves differently for a
+   * previewer, and no row to filter out of a later read. A filter is a rule someone can forget to
+   * re-apply in the next read; a row that was never created cannot be forgotten about. That is the whole
+   * argument, and it holds against the CURRENT storage shape — no column, no migration, no RLS change.
+   *
+   * WHY AUTHORIZATION CANNOT BE ASKED FOR. Whether this is a preview is a property of the ROUTE the
+   * request took and of the STORED ROW's `status`, both read server-side; it is never a body field. A
+   * caller cannot upgrade an ordinary start into a preview, and cannot downgrade a preview into a
+   * recordable play, because the second needs a write this route cannot reach. The `preview: true` in the
+   * answer is a statement the server makes about the route it served, not a client assertion echoed back.
+   *
+   * WHAT REFUSES, AND HOW THE ANSWERS ARE SHAPED TO LEAK NOTHING:
+   *   401 authentication_required       no validated session (the shared pre-decision gate)
+   *   403 preview_not_authorized        BYTE-IDENTICAL for: a row that does not exist, a row the caller
+   *                                     cannot manage, a foreign private row, an ownerless club row and
+   *                                     a club member who is not an admin. One answer, constant copy
+   *                                     describing the rule rather than the state of the target.
+   *   409 preview_requires_draft        the caller DOES manage this row and it is not a draft — reachable
+   *                                     only by someone who can already read `status` on the detail
+   *                                     route, so it discloses nothing the authority did not already hold
+   *   404 board_not_found               an authorized previewer named a board the set does not hold
+   *   400 invalid_board_number, invalid_original_seat, client_identity_refused — caller-side shape
+   *                                     problems, id-independent
+   *   503 club_store_unavailable / tournament_store_unavailable — storage could not be consulted, and
+   *                                     nothing was guessed either way
+   */
+  router.post('/tournaments/:tournamentId/preview/boards/:boardNumber/start', (req, res) => {
+    const tournamentId = tournamentIdParam(req, res);
+    if (tournamentId === null) return undefined;
+    const boardNumber = String(req.params.boardNumber ?? '').trim();
+    if (!isBoardNumber(boardNumber)) {
+      return void res.status(400).json({ error: 'invalid_board_number', detail: `boardNumber must be 1-${MAX_BOARD_NUMBER_CHARS} characters.` });
+    }
+    return guarded('previewBoard', req, res, {
+      tournamentId,
+      boardNumber,
+      // A target that is not there is answered with the SAME bytes as a target the caller may not
+      // preview. See the `missingTarget` hook in `resolveContext`.
+      missingTarget: (res) => void res.status(403).json(previewDeniedBody())
+    }, async (context, value) => {
+      const board = await store.getBoard({ tournamentId: context.tournamentId, boardNumber });
+      if (board?.unavailable) {
+        return { unavailable: true, detail: 'the board could not be read, or its rows disagree; no preview was started' };
+      }
+      if (!board) return { error: 'board_not_found', detail: `board ${boardNumber} is not in this tournament` };
+      // The stored deal is re-validated on the way out here exactly as on the real start route: a
+      // preview that silently played a corrupted board would tell the administrator the set is sound when
+      // it is not, which is the one thing the review exists to find out.
+      const checked = validateBoardSubmission([board], { maxBoards: bounds.maxBoards });
+      if (!checked.ok) return { error: checked.reason, detail: checked.detail };
+      return {
+        tournament_id: context.tournamentId,
+        board_number: board.board_number,
+        dealer: board.dealer,
+        vulnerability: board.vulnerability,
+        hands: board.hands,
+        tags: board.tags ?? null,
+        original_seat: value.originalSeat,
+        visibility: context.row.visibility,
+        club_id: context.row.clubId === '' ? null : context.row.clubId,
+        // THE MODE, AS DATA. `preview` is what the frontend switches its whole presentation on;
+        // `persisted:false` and `attempt_write_permitted:false` say so in the same breath instead of
+        // leaving a client to infer it from a route name; `tournament_status` records WHY this is a
+        // preview at all; `effects` names each protected surface and states that it is untouched.
+        preview: true,
+        persisted: false,
+        attempt_write_permitted: false,
+        tournament_status: context.row.status,
+        effects: TOURNAMENT_PREVIEW_EFFECTS
+      };
+    });
+  });
+
   router.get('/tournaments/:tournamentId/attempts', (req, res) => {
     const tournamentId = tournamentIdParam(req, res);
     if (tournamentId === null) return undefined;
@@ -1368,6 +1608,9 @@ module.exports = {
   tournamentListScope,
   authorizeTournamentCreate,
   authorizeVisibilityTarget,
+  authorizeTournamentPreview,
+  previewDeniedBody,
+  TOURNAMENT_PREVIEW_EFFECTS,
   manageRefusalReason,
   authorizeTournamentOperation,
   createTournamentRouter,

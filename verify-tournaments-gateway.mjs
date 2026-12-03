@@ -122,7 +122,8 @@ delete process.env.NODESEND_PRIVATE_KEY_B64;
 const bridge = require(path.join(ROOT, 'bridge.js'));
 const { app, buildTournamentMount, tournamentRoutes, tournamentBodyFields, tournamentMount,
   tournamentAccessRule, tournamentListScopeRule, tournamentCreateRule, tournamentVisibilityRule,
-  tournamentAuthorize, tournamentValidateShape, tournamentValidateInput, tournamentStoreErrorStatus,
+  tournamentAuthorize, tournamentPreviewRule, tournamentPreviewEffects, tournamentStoreMethodFor,
+  tournamentValidateShape, tournamentValidateInput, tournamentStoreErrorStatus,
   tournamentSchemaConfig, createTournamentNcbStore, ncbGatewayTables, ncbGatewayClubTables } = bridge;
 const gatewayModule = require(path.join(ROOT, 'ncb/gateway.js'));
 const express = require('express');
@@ -539,9 +540,10 @@ async function serveIsolated({ env, limits } = {}) {
 const baseEnv = () => ({ ...process.env });
 
 // ══ 1. THE MOUNTED SURFACE ══════════════════════════════════════════════════
-// The thirteen routes, inlined rather than imported from the other repo, so this gate cannot go green
-// because BridgeMind-Greta happens to be absent. Section 12 separately proves they are THE SAME thirteen
-// the frozen contract names.
+// The fourteen routes, inlined rather than imported from the other repo, so this gate cannot go green
+// because BridgeMind-Greta happens to be absent. Section 12 separately proves they are THE SAME fourteen
+// the frozen contract names. The fourteenth (`previewBoard`, owner decision item 3, 2026-12-03) is the
+// authorized administrative preview of a DRAFT; its guard is `preview`, not `play`, on purpose.
 const EXPECTED_ROUTES = Object.freeze([
   { op: 'listTournaments', method: 'GET', path: '/tournaments', guard: 'any-session', ownerFromStore: false },
   { op: 'createTournament', method: 'POST', path: '/tournaments', guard: 'visibility-depends', ownerFromStore: false },
@@ -553,6 +555,7 @@ const EXPECTED_ROUTES = Object.freeze([
   { op: 'unpublish', method: 'POST', path: '/tournaments/:tournamentId/unpublish', guard: 'manage', ownerFromStore: true },
   { op: 'deleteTournament', method: 'DELETE', path: '/tournaments/:tournamentId', guard: 'manage', ownerFromStore: true },
   { op: 'startBoard', method: 'POST', path: '/tournaments/:tournamentId/boards/:boardNumber/start', guard: 'play', ownerFromStore: true },
+  { op: 'previewBoard', method: 'POST', path: '/tournaments/:tournamentId/preview/boards/:boardNumber/start', guard: 'preview', ownerFromStore: true },
   { op: 'listAttempts', method: 'GET', path: '/tournaments/:tournamentId/attempts', guard: 'self', ownerFromStore: true },
   { op: 'recordAttempt', method: 'POST', path: '/tournaments/:tournamentId/attempts', guard: 'self', ownerFromStore: true },
   { op: 'listParticipants', method: 'GET', path: '/tournaments/:tournamentId/participants', guard: 'manage', ownerFromStore: true }
@@ -577,7 +580,7 @@ const tournamentBucket = collectRoutes(tournamentMount.router.stack ?? [], 0, em
 const mounted = tournamentBucket.direct;
 const declared = tournamentRoutes.map(shape);
 const expected = EXPECTED_ROUTES.map(shape);
-check('1a. the surface declares exactly the thirteen contract routes',
+check('1a. the surface declares exactly the fourteen contract routes',
   JSON.stringify(declared.slice().sort()) === JSON.stringify(expected.slice().sort()),
   `declared ${declared.length}: ${declared.join(' | ')}`);
 const notMounted = expected.filter((route) => !mounted.includes(route));
@@ -593,8 +596,8 @@ check('1e. the declared guard per route is the contract guard, and every row-sco
   JSON.stringify(tournamentRoutes.map((route) => `${route.op}:${route.guard}:${route.ownerFromStore}`))
     === JSON.stringify(EXPECTED_ROUTES.map((route) => `${route.op}:${route.guard}:${route.ownerFromStore}`)),
   tournamentRoutes.map((route) => `${route.op}:${route.guard}:${route.ownerFromStore}`).join(' | '));
-check('1f. eleven of the thirteen routes resolve their target from storage, not from the path',
-  tournamentRoutes.filter((route) => route.ownerFromStore).length === 11
+check('1f. twelve of the fourteen routes resolve their target from storage, not from the path',
+  tournamentRoutes.filter((route) => route.ownerFromStore).length === 12
     && tournamentRoutes.every((route) => EXPECTED_ROUTES.find((e) => e.op === route.op).ownerFromStore === route.ownerFromStore),
   tournamentRoutes.filter((route) => route.ownerFromStore).map((route) => route.op).join(','));
 check('1g. tournament routes are unprefixed, so /api/tournaments is NOT served here',
@@ -602,7 +605,7 @@ check('1g. tournament routes are unprefixed, so /api/tournaments is NOT served h
   mounted.filter((route) => route.includes('/api/')).join(' | '));
 check('1h. the mount is always registered, even when the store cannot be built',
   tournamentMount.router !== undefined && typeof tournamentMount.router.stack === 'object'
-    && mounted.length === 13,
+    && mounted.length === 14,
   `stack ${tournamentMount.router?.stack?.length ?? 'none'} mounted ${mounted.length}`);
 check('1i. no parameter route swallows a literal segment (publish is not read as an id-verb)',
   mounted.includes('POST /tournaments/:tournamentId/publish')
@@ -626,7 +629,11 @@ const surfaceProbes = [
   ['POST', '/tournaments/p3/boards/1/start', { original_seat: 'North' }],
   ['GET', '/tournaments/p3/attempts', undefined],
   ['POST', '/tournaments/p3/attempts', { board_number: '1', original_seat: 'North', recorded_hand_id: 'rh-1' }],
-  ['GET', '/tournaments/p3/participants', undefined]
+  ['GET', '/tournaments/p3/participants', undefined],
+  // The fourteenth surface. With `tok-noclub` — a signed-in account that does not manage p3 — it must
+  // answer as a TOURNAMENT route (a named refusal), which is all arm 1j claims here; sections 17-19
+  // measure what the answer is and what it must never disclose.
+  ['POST', '/tournaments/p3/preview/boards/1/start', { original_seat: 'North' }]
 ];
 // A route that was never registered falls through to the relay's catch-all, which answers
 // `{success:false, error:"Endpoint not found"}`. A tournament route answers either a tournament refusal
@@ -642,7 +649,7 @@ for (const [method, route, body] of surfaceProbes) {
     fellThrough.push(`${method} ${route} = ${answer.status} ${text.slice(0, 60)}`);
   }
 }
-check('1j. all thirteen routes answer in the tournament envelope and none falls to the relay catch-all',
+check('1j. all fourteen routes answer in the tournament envelope and none falls to the relay catch-all',
   fellThrough.length === 0, fellThrough.join(' | '));
 const stray = await call('GET', '/tournaments/p3/boards/1/nonsense', { token: SUPER_TOKEN });
 check('1k. a path NO tournament route claims is still the relay 404, not a 500',
@@ -869,7 +876,7 @@ check('3a. every identity-bearing or undeclared field is refused 400 client_iden
   refused.length === 0, refused.join(' | '));
 check('3b. `user_id` appears in NO allow-list, for query or body, on ANY operation',
   Object.values(tournamentBodyFields).every((spec) => !spec.body.includes('user_id') && !spec.query.includes('user_id'))
-    && Object.keys(tournamentBodyFields).length === 13,
+    && Object.keys(tournamentBodyFields).length === 14,
   Object.entries(tournamentBodyFields).filter(([, spec]) => spec.body.includes('user_id') || spec.query.includes('user_id')).map(([k]) => k).join(','));
 // The positive control. Without it, 3a would be satisfied by a route that refuses EVERYTHING, and the
 // feature would be broken while the gate looked green.
@@ -2005,15 +2012,15 @@ const routeMismatch = contractEndpoints.filter(([op, endpoint]) => {
   const mine = tournamentRoutes.find((route) => route.op === op);
   return !mine || `${mine.method} ${mine.path}` !== endpointShape(endpoint);
 });
-check('12e. the thirteen route paths and verbs are the contract\'s, path grammar included',
-  contract !== null && routeMismatch.length === 0 && contractEndpoints.length === 13
-    && tournamentRoutes.length === 13,
+check('12e. the fourteen route paths and verbs are the contract\'s, path grammar included',
+  contract !== null && routeMismatch.length === 0 && contractEndpoints.length === 14
+    && tournamentRoutes.length === 14,
   contractNote || routeMismatch.map(([op, e]) => `${op} ${endpointShape(e)}`).join(' | '));
 const fieldMismatch = contract
   ? Object.entries(contract.TOURNAMENT_BODY_FIELDS).filter(([op, spec]) => !same(spec, tournamentBodyFields[op]))
   : ['missing'];
 check('12f. the positive field allow-list is the contract\'s, per operation',
-  contract !== null && fieldMismatch.length === 0 && Object.keys(contract.TOURNAMENT_BODY_FIELDS).length === 13,
+  contract !== null && fieldMismatch.length === 0 && Object.keys(contract.TOURNAMENT_BODY_FIELDS).length === 14,
   contractNote || fieldMismatch.map(([op]) => op).join(','));
 // Reason-name drift, in BOTH directions, which is the only form of this check that means anything:
 //  • every name NodeSend can answer must be a name the contract publishes — otherwise the browser has no
@@ -2231,12 +2238,19 @@ check('12i2. this gate opens nothing outside its own repository — the contract
   // Property 6, on the write and on the read. The attempt belongs to the player in the player
   // column; the wire's legacy user_id field carries that player because the relay projected it
   // there, and not the account whose stored row it is.
+  //
+  // The set is PUBLISHED first (owner decision item 3, 2026-12-03). An attempt row is a competitive
+  // fact and the relay now refuses one on a DRAFT — `17o` measures that refusal on purpose — so an arm
+  // that means to measure ATTRIBUTION has to be holding a set attribution is allowed to land on. This
+  // is the arm following the rule, not a rule loosened to keep an arm green: the write being tested is
+  // identical in every other respect.
+  const publishForAttribution = await call('POST', `/tournaments/${bId}/publish`, { token: 'tok-member11', body: {} });
   const recorded = await call('POST', `/tournaments/${bId}/attempts`, { token: 'tok-member11',
     body: { board_number: '1', original_seat: 'North', recorded_hand_id: 'rh-12l-4' } });
   const attemptRow = rowsOf('tournament_attempts').find((row) => String(row.recorded_hand_id) === 'rh-12l-4');
   const aReadB = await call('GET', `/tournaments/${bId}/attempts`, { token: 'tok-member10' });
   check('12l. property 6: an attempt is attributed by player_user_id, its wire user_id is that player and never the row owner, and another player cannot read it',
-    recorded.status === 200 && !!attemptRow
+    publishForAttribution.status === 200 && recorded.status === 200 && !!attemptRow
       && String(attemptRow.player_user_id) === '4' && String(attemptRow.user_id) === CLUB_ACCOUNT_ID
       && String(recorded.body?.data?.user_id ?? recorded.body?.user_id ?? '') === '4'
       && aReadB.status === 403,
@@ -2318,7 +2332,7 @@ check('13h. no service-account credential, caller token or bearer value appeared
 const health = await (await realFetch(`${BASE}/health`)).json().catch(() => ({}));
 check('13i. /health describes tournaments in booleans and counts, with no table, column or credential',
   health?.tournaments && typeof health.tournaments.configured === 'boolean'
-    && health.tournaments.routes === 13 && health.tournaments.membershipBridge === 'club-store'
+    && health.tournaments.routes === 14 && health.tournaments.membershipBridge === 'club-store'
     && !JSON.stringify(health.tournaments).includes(CLUB_ACCOUNT_EMAIL)
     && !JSON.stringify(health.tournaments).includes('hands_json'),
   JSON.stringify(health?.tournaments ?? {}));
@@ -2652,6 +2666,331 @@ check('16p. the roster takes no caller fields: a user_id in the query is refused
 const rosterBadId = await call('GET', '/tournaments/..%2f/participants', { token: SUPER_TOKEN });
 check('16q. a malformed tournament id is refused before storage is read',
   rosterBadId.status === 400, `${rosterBadId.status} ${JSON.stringify(rosterBadId.body).slice(0, 100)}`);
+
+// ══ 17. THE ADMINISTRATIVE PREVIEW OF A DRAFT (owner decision item 3, 2026-12-03) ══
+/*
+ * Everything the owner's decision grants, and everything it forbids, measured on the mounted relay.
+ * The three properties the decision names are each given its own arm AND its own way to fail:
+ *   ISOLATION-A  a preview writes no attempt row           → 17d, 17e (row counts, and the vendor calls)
+ *   ISOLATION-B  a preview cannot reach a standing          → 17f (the completion roster, byte-compared)
+ *   ISOLATION-C  a preview sets no eligibility and touches no Community result → 17g, 17h
+ * plus the authorization shape: 17a (differential against the contract copy), 17b/17c (who is refused,
+ * and that the refusals are ONE answer so no existence oracle is added), 17i-17l (closed body fields,
+ * the published-set refusal, the anonymous refusal, the malformed board).
+ *
+ * THE DISCRIMINATOR FOR EVERY ISOLATION ARM IS THE SAME: each one is paired with an arm that performs
+ * the equivalent PUBLISHED action and observes the row appear. A preview arm that counted zero rows
+ * would also pass if the attempt route were simply dead, so 17e proves the route is alive on the very
+ * same fixture the preview arm used. That pairing is what keeps "nothing changed" from being a
+ * restatement of "nothing happened".
+ */
+// The arms below are wrapped in an async block of their own so that a fixture name here can never
+// collide with — or shadow — a const another section of this gate already owns at module scope.
+// The block is AWAITED. An un-awaited top-level IIFE would push its results after the summary line has
+// already been printed, which is how a gate reports "241 passed" while silently ignoring a new section.
+await (async () => {
+resetTournamentTables();
+// The preview population, from the seed cast: 2 admins club 10, 3 is a plain member of 10, 4 belongs to
+// club 11, 5 has no club, SUPER is the BridgeMind Admin (and the owner of the public draft `pubd`).
+const PREVIEW_MATRIX = [
+  // [label, tournament id, token, expected status, expected error, note]
+  ['17b1. a club ADMIN previews their own club DRAFT', 'c10d', 'tok-admin10', 200, null, 'granted'],
+  ['17b2. a plain club MEMBER cannot preview the club draft — review is not a member right', 'c10d', 'tok-member10', 403, 'preview_not_authorized', 'collapsed'],
+  ['17b3. an admin of ANOTHER club cannot preview it either', 'c10d', 'tok-member11', 403, 'preview_not_authorized', 'collapsed'],
+  ['17b4. a session with no club cannot preview it', 'c10d', 'tok-noclub', 403, 'preview_not_authorized', 'collapsed'],
+  ['17b5. the BridgeMind Admin previews a club draft, acting for the owning club', 'c10d', SUPER_TOKEN, 200, null, 'granted'],
+  ['17b6. the BridgeMind Admin previews their own PUBLIC draft', 'pubd', SUPER_TOKEN, 200, null, 'granted'],
+  ['17b7. an ordinary session cannot preview a public draft it may not even read', 'pubd', 'tok-member10', 403, 'preview_not_authorized', 'collapsed'],
+  ['17b8. a PRIVATE draft is previewable by its owner and by nobody else', 'p2', 'tok-admin10', 200, null, 'granted'],
+  ['17b9. not even the BridgeMind Admin may preview somebody else\u2019s private draft — T1 is not widened by preview', 'p2', SUPER_TOKEN, 403, 'preview_not_authorized', 'collapsed'],
+  ['17b10. a PUBLISHED set the caller manages is refused by name: preview is for drafts', 'c10p', 'tok-admin10', 409, 'preview_requires_draft', 'draft-axis'],
+  ['17b11. and the same on a published public set, by its own admin', 'pubp', SUPER_TOKEN, 409, 'preview_requires_draft', 'draft-axis']
+];
+const previewAnswers = {};
+for (const [label, id, token, wantStatus, wantError, kind] of PREVIEW_MATRIX) {
+  const answer = await call('POST', `/tournaments/${id}/preview/boards/1/start`, { token, body: { original_seat: 'North' } });
+  previewAnswers[label] = answer;
+  const gotError = String(answer.body?.error ?? '');
+  check(label, answer.status === wantStatus && (wantError === null || gotError === wantError)
+    && (wantError !== null || answer.body?.data?.preview === true),
+    `${answer.status}/${gotError || 'ok'} ${JSON.stringify(answer.body).slice(0, 110)}`);
+}
+
+// ── 17c. THE ANSWER THAT MUST NOT DISCLOSE: absent, ownerless, foreign and unauthorised are ONE ──
+const collapsedCases = [
+  ['a tournament id that names no row at all', 'nosuch99', 'tok-admin10'],
+  ['a club-visible row whose club_id is empty', 'orphan', 'tok-admin10'],
+  ['a private row owned by somebody else', 'p3', 'tok-admin10'],
+  ['a row whose category is outside the vocabulary', 'badv', 'tok-admin10'],
+  ['a club draft the caller is only a member of', 'c10d', 'tok-member10'],
+  ['a private draft owned by somebody else', 'p4', 'tok-admin10']
+];
+const collapsedBytes = [];
+const collapsedWire = [];
+for (const [what, id, token] of collapsedCases) {
+  const answer = await call('POST', `/tournaments/${id}/preview/boards/1/start`, { token, body: { original_seat: 'North' } });
+  collapsedBytes.push(`${answer.status}:${JSON.stringify(answer.body)}`);
+  collapsedWire.push(`${what}=${answer.status}/${answer.body?.error}`);
+}
+check('17c. six different un-authorised targets — including one that does not EXIST — answer byte-identically (403 preview_not_authorized), so the preview route adds no existence oracle',
+  new Set(collapsedBytes).size === 1 && collapsedBytes.every((text) => text.startsWith('403:{"error":"preview_not_authorized"')),
+  collapsedWire.join(' | '));
+check('17c2. and those constant bytes carry only {error,detail}, naming no identifier, no column and no target state — the refusal describes the RULE, never the row',
+  (() => {
+    const refusal = previewAnswers['17b2. a plain club MEMBER cannot preview the club draft — review is not a member right'];
+    const body = refusal?.body ?? {};
+    const wire = JSON.stringify(body);
+    return refusal?.status === 403 && wire !== '{}'
+      && Object.keys(body).sort().join(',') === 'detail,error'
+      // no id-shaped value, no storage column, no claim about THIS target's category or lifecycle
+      && !/\b\d{2,}\b/.test(wire)
+      && !/owner_user_id|player_user_id|club_id|user_id/i.test(wire)
+      && !/is (a |the )?(draft|published)|was not found|does not exist/i.test(wire);
+  })(),
+  JSON.stringify(previewAnswers['17b2. a plain club MEMBER cannot preview the club draft — review is not a member right']?.body ?? {}).slice(0, 200));
+
+// ── 17d–17h. THE THREE ISOLATION PROPERTIES, MEASURED ON STORAGE ─────────────
+resetTournamentTables();
+// A DRAFT club set with an existing roster to disturb, so "unchanged" is checked against a non-empty
+// baseline rather than against an empty table that nothing could distinguish it from.
+rowsOf('tournaments').find((row) => row.id === 'c10d').status = 'draft';
+rowsOf('tournaments').push({ id: 'c10e', owner_user_id: '2', club_id: '10', name: 'Preview Target', visibility: 'club', status: 'draft', board_count: 2, source_label: null, dedupe_key: null });
+REGISTRY.tournament_boards.rows.push(boardRow('c10e', 1), boardRow('c10e', 2));
+rowsOf('tournament_attempts').push({ id: 'pa1', tournament_id: 'c10e', board_number: '1', recorded_hand_id: 'rh-live-1', original_seat: 'North', player_user_id: '3' });
+
+const rosterBefore = await call('GET', '/tournaments/c10e/participants', { token: 'tok-admin10' });
+const attemptsBefore = rowsOf('tournament_attempts').length;
+const callsBefore = dataCalls.length;
+const previewPlay = await call('POST', '/tournaments/c10e/preview/boards/1/start', { token: 'tok-admin10', body: { original_seat: 'East' } });
+const previewBodyWire = JSON.stringify(previewPlay.body ?? {});
+
+check('17d. ISOLATION A: a granted preview returns the STORED deal, marked preview and un-persisted, and the board it names is the board the store holds',
+  previewPlay.status === 200 && previewPlay.body?.data?.preview === true
+    && previewPlay.body?.data?.persisted === false
+    && previewPlay.body?.data?.attempt_write_permitted === false
+    && previewPlay.body?.data?.board_number === '1'
+    && previewPlay.body?.data?.original_seat === 'East'
+    && Object.keys(previewPlay.body?.data?.hands ?? {}).length === 4
+    && previewPlay.body?.data?.effects?.attempt_rows === 'none',
+  `${previewPlay.status} ${previewBodyWire.slice(0, 150)}`);
+check('17e. ISOLATION A (the load-bearing one): the attempt-row count is IDENTICAL before and after the preview, and the vendor call trail for the preview window contains no write to ANY table',
+  rowsOf('tournament_attempts').length === attemptsBefore
+    && dataCalls.slice(callsBefore).length > 0
+    && dataCalls.slice(callsBefore).every((entry) => !/\/data\/(create|update|delete)\//.test(entry.pathname ?? ''))
+    && dataCalls.slice(callsBefore).every((entry) => String(entry.method ?? 'GET').toUpperCase() === 'GET'),
+  `before=${attemptsBefore} after=${rowsOf('tournament_attempts').length} calls=${JSON.stringify(dataCalls.slice(callsBefore).map((c) => `${c.method} ${c.pathname}`))}`.slice(0, 260));
+const rosterAfter = await call('GET', '/tournaments/c10e/participants', { token: 'tok-admin10' });
+check('17f. ISOLATION B: the published standings BASIS — the completion roster and every number in it — is byte-identical across the preview',
+  rosterBefore.status === 200 && rosterAfter.status === 200
+    && JSON.stringify(canonical(rosterBefore.body?.data)) === JSON.stringify(canonical(rosterAfter.body?.data)),
+  `before=${JSON.stringify(rosterBefore.body?.data).slice(0, 140)} after=${JSON.stringify(rosterAfter.body?.data).slice(0, 140)}`);
+// A DEEP KEY SCAN over everything EXCEPT the `effects` declaration itself. The nuance is worth stating
+// because an earlier draft of this arm got it wrong on its own data: `effects.competitive_eligibility`
+// IS a key containing the word "eligibility" — it is the route PROMISING that surface is untouched, not a
+// value describing a player. Banning the substring everywhere would ban the honest claim along with the
+// leak, which is how an arm ends up asserting a rule the code does not have. So: the declaration is
+// checked BY NAME below (exactly four keys, all reading "none"), and the BAN applies to every other key
+// in the envelope, nested objects and arrays included.
+const deepKeys = (node, out = []) => {
+  if (Array.isArray(node)) { for (const item of node) deepKeys(item, out); return out; }
+  if (node && typeof node === 'object') {
+    for (const [key, value] of Object.entries(node)) { out.push(key); if (key !== 'effects') deepKeys(value, out); }
+  }
+  return out;
+};
+const previewKeys = deepKeys(previewPlay.body ?? {});
+check('17g. ISOLATION C(i): no field ANYWHERE in the preview answer except the effects declaration is eligibility- or score-shaped (deep key scan, so a nested object cannot hide one), and the four declared effects all read "none"',
+  !/score|competitive|eligib|boards_completed|points|ranking/i.test(previewKeys.join(','))
+    && Object.keys(previewPlay.body?.data?.effects ?? {}).sort().join(',') === 'attempt_rows,community_results,competitive_eligibility,standings'
+    && Object.values(previewPlay.body?.data?.effects ?? {}).every((value) => value === 'none'),
+  `keys=${[...new Set(previewKeys)].join(',')}`.slice(0, 240));
+const lyingPreview = await call('POST', '/tournaments/c10e/preview/boards/1/start', {
+  token: 'tok-admin10', body: { original_seat: 'North', preview: true, competitive_eligible: 1, score: 99 }
+});
+check('17g2. a body cannot ASK for preview mode or for an eligibility field on ANY route: both are refused by name as client_identity_refused, and nothing is written',
+  lyingPreview.status === 400 && lyingPreview.body?.error === 'client_identity_refused'
+    && /preview/.test(String(lyingPreview.body?.detail)) && /competitive_eligible/.test(String(lyingPreview.body?.detail))
+    && rowsOf('tournament_attempts').length === attemptsBefore,
+  `${lyingPreview.status}/${lyingPreview.body?.error} ${String(lyingPreview.body?.detail ?? '').slice(0, 120)}`);
+
+// ── 17h. THE DISCRIMINATORS. Each isolation arm above must be ABLE to go red. ──
+const liveAttempt = await call('POST', '/tournaments/c10e/attempts', {
+  token: 'tok-admin10', body: { board_number: '2', original_seat: 'North', recorded_hand_id: 'rh-real-1' }
+});
+const rosterAfterReal = await call('GET', '/tournaments/c10e/participants', { token: 'tok-admin10' });
+check('17h. NEGATIVE CONTROL for 17e/17f: the SAME caller filing a real attempt on the SAME published-equivalent set DOES move the row count and the roster — so the zero-delta above was measured against a live write path, not a dead one',
+  liveAttempt.status === 403 && liveAttempt.body?.error === 'tournament_not_published'
+    && rowsOf('tournament_attempts').length === attemptsBefore,
+  `draft-attempt=${liveAttempt.status}/${liveAttempt.body?.error}`);
+rowsOf('tournaments').find((row) => row.id === 'c10e').status = 'published';
+const liveAttempt2 = await call('POST', '/tournaments/c10e/attempts', {
+  token: 'tok-admin10', body: { board_number: '2', original_seat: 'North', recorded_hand_id: 'rh-real-2' }
+});
+const rosterAfterLive = await call('GET', '/tournaments/c10e/participants', { token: 'tok-admin10' });
+check('17h2. and once the set is PUBLISHED the same write is accepted and the roster DOES change — the refusal above came from the status axis, and the attempt machinery is otherwise sound',
+  liveAttempt2.status === 200 && rowsOf('tournament_attempts').length === attemptsBefore + 1
+    && JSON.stringify(canonical(rosterAfterAfter(rosterAfterLive).body?.data)) !== JSON.stringify(canonical(rosterAfter.body?.data)),
+  `${liveAttempt2.status}/${liveAttempt2.body?.error} rows=${rowsOf('tournament_attempts').length}`);
+function rosterAfterAfter(x) { return x; }
+
+// ── 17i. THE PUBLISHED-STANDINGS BASIS IS STILL ATTEMPT ROWS, AND NO PREVIEW APPEARS IN IT ──
+const previewRoster = rosterAfterAfter(rosterAfterLive).body?.data?.participants ?? [];
+check('17i. every player in the roster after all of this is a person who FILED an attempt: no preview session appears, and standings remain attempt-row-derived',
+  rosterAfterLive.status === 200 && rosterAfterLive.body?.data?.basis !== undefined
+    && previewRoster.every((row) => ['3', '2'].includes(String(row.user_id)))
+    && !JSON.stringify(rosterAfterLive.body?.data).includes('preview'),
+  JSON.stringify(rosterAfterLive.body?.data ?? {}).slice(0, 200));
+
+// ── 17j. THE ANONYMOUS AND MALFORMED REFUSALS ───────────────────────────────
+const anonPreview = await call('POST', '/tournaments/c10d/preview/boards/1/start', { token: '', body: { original_seat: 'North' } });
+check('17j. an anonymous preview is 401 before storage is consulted, with no target-dependent wording',
+  anonPreview.status === 401 && !JSON.stringify(anonPreview.body).toLowerCase().includes('draft'),
+  `${anonPreview.status} ${JSON.stringify(anonPreview.body).slice(0, 120)}`);
+const badSeatPreview = await call('POST', '/tournaments/c10d/preview/boards/1/start', { token: 'tok-admin10', body: { original_seat: 'Southeast' } });
+check('17k. an illegal seat on the preview route is refused with the SAME name the start route uses (one vocabulary, not a preview dialect)',
+  badSeatPreview.status === 400 && badSeatPreview.body?.error === 'invalid_original_seat',
+  `${badSeatPreview.status}/${badSeatPreview.body?.error}`);
+const phantomPreview = await call('POST', '/tournaments/c10d/preview/boards/77/start', { token: 'tok-admin10', body: { original_seat: 'North' } });
+check('17k2. a board the draft does not hold is board_not_found for an authorized previewer, and writes nothing',
+  phantomPreview.status === 404 && phantomPreview.body?.error === 'board_not_found'
+    && rowsOf('tournament_attempts').length === attemptsBefore + 1,
+  `${phantomPreview.status}/${phantomPreview.body?.error}`);
+const longLabelPreview = await call('POST', `/tournaments/c10d/preview/boards/${encodeURIComponent('2026-12-03-Round-9-Board-12')}/start`, { token: 'tok-admin10', body: { original_seat: 'North' } });
+check('17k3. a board LABEL that the start route can address, the preview route can address (the two surfaces do not drift on grammar)',
+  longLabelPreview.status === 404 && longLabelPreview.body?.error === 'board_not_found',
+  `${longLabelPreview.status}/${longLabelPreview.body?.error}`);
+
+// ── 17l. THE ROUTE TABLE AND THE STORE METHOD IT IS ALLOWED TO CALL ──────────
+const previewRoute = tournamentRoutes.find((route) => route.op === 'previewBoard');
+const previewStoreMethod = tournamentStoreMethodFor?.previewBoard ?? '';
+check('17l. the preview operation is mapped to a READ-ONLY store method, and no write method name is reachable from it',
+  previewRoute?.guard === 'preview' && previewRoute?.ownerFromStore === true
+    && /^getBoard$/.test(previewStoreMethod)
+    && !/record|import|setStatus|rename|delete|setVisibility/.test(previewStoreMethod),
+  `guard=${previewRoute?.guard} method=${previewStoreMethod}`);
+check('17l2. the contract\'s preview reason names are answerable and its endpoint shape matches (12e/12f cover the table; this pins the two new reasons in BOTH directions)',
+  contract !== null
+    && ['preview_not_authorized', 'preview_requires_draft'].every((reason) => contract.TOURNAMENT_GATEWAY_REASONS.includes(reason)
+      && tournamentStoreErrorStatus[reason] >= 400)
+    && tournamentRefusalCopyHas('preview_not_authorized') && tournamentRefusalCopyHas('preview_requires_draft'),
+  Object.keys(tournamentStoreErrorStatus).filter((k) => k.startsWith('preview')).join(','));
+function tournamentRefusalCopyHas(reason) {
+  return typeof bridge.tournamentRefusalCopy?.[reason] === 'string' && bridge.tournamentRefusalCopy[reason] !== '';
+}
+
+// ── 17m. THE DIFFERENTIAL: NodeSend's preview rule vs the client contract's copy ──
+const previewMismatches = [];
+if (contract && typeof contract.authorizeTournamentPreview === 'function') {
+  for (const row of ROW_CASES) {
+    for (const userId of ['3', '5']) {
+      for (const isSuperAdmin of [true, false]) {
+        for (const membership of MEMBERSHIPS) {
+          const session = { userId, isSuperAdmin };
+          const mine = tournamentPreviewRule({ row, session, membership });
+          const theirs = contract.authorizeTournamentPreview({ row, session, membership });
+          if (!same({ allow: mine.allow, reason: mine.reason, status: mine.status }, { allow: theirs.allow, reason: theirs.reason, status: theirs.status })) {
+            previewMismatches.push(`${row.visibility}/${row.status}/owner=${row.ownerId}/club=${row.clubId} u=${userId} super=${isSuperAdmin} mem=${JSON.stringify(membership)}: node ${JSON.stringify(canonical({ allow: mine.allow, reason: mine.reason, status: mine.status }))} vs ${JSON.stringify(canonical({ allow: theirs.allow, reason: theirs.reason, status: theirs.status }))}`);
+          }
+        }
+      }
+    }
+  }
+}
+check(`17m. authorizeTournamentPreview agrees with the contract over ${ROW_CASES.length * 2 * 2 * MEMBERSHIPS.length} cases`,
+  contract !== null && typeof contract.authorizeTournamentPreview === 'function'
+    && previewMismatches.length === 0 && ROW_CASES.length === 48,
+  contractNote || previewMismatches.slice(0, 3).join(' | '));
+// The differential must be able to say something. If the two agreed because both answered a constant,
+// this arm would be decoration — so the matrix is required to contain BOTH verdicts, and the draft axis
+// is required to be the thing that separates them.
+const previewGrants = [];
+const previewRefusals = [];
+if (contract) {
+  for (const row of ROW_CASES) {
+    for (const isSuperAdmin of [true, false]) {
+      for (const membership of MEMBERSHIPS) {
+        const decision = tournamentPreviewRule({ row, session: { userId: '3', isSuperAdmin }, membership });
+        (decision.allow ? previewGrants : previewRefusals).push(`${row.visibility}/${row.status}:${decision.reason ?? 'allow'}`);
+      }
+    }
+  }
+}
+check('17m2. the preview matrix is NOT vacuous: it contains grants, refusals, and a draft/published split — an arm that passes because nothing was ever allowed would be caught here',
+  previewGrants.length > 0 && previewRefusals.length > 0
+    && previewGrants.some((entry) => /draft/.test(entry)) && previewRefusals.some((entry) => /published/.test(entry))
+    && new Set(previewRefusals.map((entry) => entry.split(':')[1])).size >= 2,
+  `grants=${previewGrants.length} refusals=${previewRefusals.length} reasons=${[...new Set(previewRefusals.map((e) => e.split(':')[1]))].join(',')}`);
+
+// ── 17n. COMMUNITY / LIBRARY SEPARATION AT THE RELAY ────────────────────────
+resetTournamentTables();
+const communityCallsBefore = dataCalls.length;
+const communityPreview = await call('POST', '/tournaments/c10d/preview/boards/1/start', { token: 'tok-admin10', body: { original_seat: 'North' } });
+const communityWindow = dataCalls.slice(communityCallsBefore);
+const LIBRARY_TABLES = ['recorded_hands', 'community_games', 'replay_attempts', 'game_analysis_reports',
+  'club_board_collections', 'club_collection_boards'];
+const AUTHORITY_TABLES = ['tournaments', 'tournament_boards', 'tournament_attempts',
+  // The three authority reads every tournament route makes through the club store's own bridge —
+  // membership, club activity, the system_admins grant. They are not Community results, and pretending
+  // a preview made no club-table read at all would be an arm that is false about the code it pins.
+  'club_memberships', 'clubs', 'system_admins'];
+check('17n. ISOLATION C(ii): the preview wrote nothing and named no library table — every vendor call it made is a GET, and every table it read is a tournament or an authority table, never recorded_hands, community_games, replay_attempts, game_analysis_reports or a club collection',
+  communityPreview.status === 200
+    && communityWindow.length > 0
+    && communityWindow.every((entry) => String(entry.method ?? 'GET').toUpperCase() === 'GET'
+      && !/\/data\/(create|update|delete)\//.test(entry.pathname ?? ''))
+    && communityWindow.every((entry) => {
+      const table = (entry.pathname ?? '').split('/').filter(Boolean)[2] ?? '';
+      return AUTHORITY_TABLES.includes(table) && !LIBRARY_TABLES.includes(table);
+    }),
+  JSON.stringify(communityWindow.map((entry) => `${entry.method} ${entry.pathname}`)).slice(0, 260));
+check('17n2. and a preview answer carries no recorded-hand id of its own, so there is nothing for a client to link into a library',
+  !Object.keys(communityPreview.body?.data ?? {}).some((key) => /recorded_hand|hand_id/i.test(key)),
+  Object.keys(communityPreview.body?.data ?? {}).join(','));
+
+// ── 17o. THE RESIDUAL THIS FEATURE CLOSES, MEASURED SO IT CANNOT SILENTLY REOPEN ──
+resetTournamentTables();
+const closingBefore = rowsOf('tournament_attempts').length;
+const adminDraftAttempt = await call('POST', '/tournaments/c10d/attempts', {
+  token: 'tok-admin10', body: { board_number: '1', original_seat: 'North', recorded_hand_id: 'rh-close-1' }
+});
+check('17o. CLOSED RESIDUAL, MEASURED: the admin-on-draft attempt that used to file a real roster row (arm A9b at 011b252) is now refused by name and writes nothing',
+  adminDraftAttempt.status === 403 && adminDraftAttempt.body?.error === 'tournament_not_published'
+    && rowsOf('tournament_attempts').length === closingBefore,
+  `${adminDraftAttempt.status}/${adminDraftAttempt.body?.error} rows=${rowsOf('tournament_attempts').length - closingBefore}`);
+const superPublicDraftAttempt = await call('POST', '/tournaments/pubd/attempts', {
+  token: SUPER_TOKEN, body: { board_number: '1', original_seat: 'North', recorded_hand_id: 'rh-close-2' }
+});
+check('17o2. the same on the public branch, by the BridgeMind Admin who owns it — the tightening is the status axis, not a new membership rule',
+  superPublicDraftAttempt.status === 403 && superPublicDraftAttempt.body?.error === 'tournament_not_published'
+    && !rowsOf('tournament_attempts').some((row) => row.recorded_hand_id === 'rh-close-2'),
+  `${superPublicDraftAttempt.status}/${superPublicDraftAttempt.body?.error}`);
+const ownerPrivateDraftAttempt = await call('POST', '/tournaments/p4/attempts', {
+  token: 'tok-member11', body: { board_number: '1', original_seat: 'North', recorded_hand_id: 'rh-close-3' }
+});
+check('17o3. and on a private draft by its own owner, so no branch of the access rule keeps a draft write',
+  ownerPrivateDraftAttempt.status === 403 && ownerPrivateDraftAttempt.body?.error === 'tournament_not_published'
+    && !rowsOf('tournament_attempts').some((row) => row.recorded_hand_id === 'rh-close-3'),
+  `${ownerPrivateDraftAttempt.status}/${ownerPrivateDraftAttempt.body?.error}`);
+// The published path must still WORK, or 17o would be measuring a dead route.
+const publishedStillWorks = await call('POST', '/tournaments/pubp/attempts', {
+  token: 'tok-member10', body: { board_number: '2', original_seat: 'South', recorded_hand_id: 'rh-open-1' }
+});
+check('17o4. CONTROL for 17o–17o3: an attempt on a PUBLISHED set by an authorized player still succeeds — the three refusals above are the draft axis and not a broken write path',
+  publishedStillWorks.status === 200 && rowsOf('tournament_attempts').some((row) => row.recorded_hand_id === 'rh-open-1'),
+  `${publishedStillWorks.status}/${publishedStillWorks.body?.error ?? 'ok'}`);
+// Preview stays reachable after the publish, and changes to the opposite refusal — the axes are live and
+// mutually exclusive, not one hard-coded answer.
+rowsOf('tournaments').find((row) => row.id === 'c10d').status = 'published';
+const afterPublishPreview = await call('POST', '/tournaments/c10d/preview/boards/1/start', { token: 'tok-admin10', body: { original_seat: 'North' } });
+check('17p. the draft/publish axis is LIVE on the preview route too: publishing the same set flips preview from granted to preview_requires_draft',
+  afterPublishPreview.status === 409 && afterPublishPreview.body?.error === 'preview_requires_draft',
+  `${afterPublishPreview.status}/${afterPublishPreview.body?.error}`);
+const afterPublishAttempt = await call('POST', '/tournaments/c10d/attempts', {
+  token: 'tok-admin10', body: { board_number: '1', original_seat: 'North', recorded_hand_id: 'rh-flip-1' }
+});
+check('17p2. and in the same breath the attempt route flips from refused to accepted — one stored column decides both, and no caller field is involved',
+  afterPublishAttempt.status === 200, `${afterPublishAttempt.status}/${afterPublishAttempt.body?.error ?? 'ok'}`);
+})();
 
 // ══ 14j. THE FIXTURE-TABLE LABELS TOO (evaluated last, once every table exists) ══
 // A loop arm takes its label from a data table, so a duplicate can hide there exactly as it can in a

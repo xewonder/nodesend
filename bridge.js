@@ -4541,6 +4541,12 @@ module.exports = {
   tournamentListScopeRule: require("./tournaments/tournamentAuthorization.js").tournamentListScope,
   tournamentCreateRule: require("./tournaments/tournamentAuthorization.js").authorizeTournamentCreate,
   tournamentVisibilityRule: require("./tournaments/tournamentAuthorization.js").authorizeVisibilityTarget,
+  // The administrative preview rule (owner decision item 3, 2026-12-03), exported on the same footing as
+  // the other four predicates: the gate measures the decision the route actually applies, and the
+  // differential in section 17 compares THIS against the client contract's own copy.
+  tournamentPreviewRule: require("./tournaments/tournamentAuthorization.js").authorizeTournamentPreview,
+  tournamentPreviewEffects: require("./tournaments/tournamentAuthorization.js").TOURNAMENT_PREVIEW_EFFECTS,
+  tournamentStoreMethodFor: require("./tournaments/tournamentAuthorization.js").TOURNAMENT_STORE_METHOD_FOR,
   tournamentValidateShape: require("./tournaments/tournamentAuthorization.js").validateTournamentRequestShape,
   tournamentValidateInput: require("./tournaments/tournamentAuthorization.js").validateTournamentInput,
   tournamentBodyFields: require("./tournaments/tournamentAuthorization.js").TOURNAMENT_BODY_FIELDS,
