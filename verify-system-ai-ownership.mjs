@@ -527,11 +527,217 @@ console.log('\n── ORPHAN: are the other twelve credential rows required? ─
     readers.length === 3 && readers.includes('ncb/systemAiCredentials.js') && readers.includes('ncb/gateway.js')
     && readers.includes('bridge.js') && bridgeProse.length === 0 && resolverCode > 0 && gatewayCode > 0,
     `code readers=[${readers.join(',')}] (docs naming the table are outside the reader universe and are NOT counted: ${docMentions.length} — ${docMentions.join(',') || 'none'}) | bridge.js code lines=${bridgeProse.length} (lines ${bridgeProse.map((b) => b.n).join(',') || 'none'}) resolver=${resolverCode} gateway=${gatewayCode}`);
-  const gw = fs.readFileSync(path.join(ROOT, 'ncb', 'gateway.js'), 'utf8');
-  check('ORPHAN-4 [SRC] the browser gateway refuses that table on EVERY verb, so no client path can reach an unreferenced row',
-    /const CREDENTIAL_TABLES = \['system_ai_credentials'\]/.test(gw)
-    && /NEVER_THROUGH_THE_GATEWAY = \[\.\.\.AUTHORITY_TABLES, \.\.\.TOURNAMENT_TABLES, \.\.\.SERVER_ONLY_TABLES, \.\.\.CREDENTIAL_TABLES\]/.test(gw),
-    'CREDENTIAL_TABLES ⊂ NEVER_THROUGH_THE_GATEWAY');
+  /* ORPHAN-4 — rewritten from a SPELLING PIN to an EXECUTED INVARIANT.
+   *
+   * What this arm used to be, verbatim, and why it was wrong:
+   *
+   *   /const CREDENTIAL_TABLES = \['system_ai_credentials'\]/
+   *   /NEVER_THROUGH_THE_GATEWAY = \[\.\.\.AUTHORITY_TABLES, \.\.\.TOURNAMENT_TABLES,
+   *      \.\.\.SERVER_ONLY_TABLES, \.\.\.CREDENTIAL_TABLES\]/
+   *
+   * That asserts HOW the block set is assembled: those four spreads, in that order, with nothing added.
+   * It therefore reddens on a correct edit — which is exactly what happened on this tree. The personal-PBN
+   * parent legitimately inserted `...PERSONAL_TABLES` between TOURNAMENT and SERVER_ONLY, while the
+   * property this arm exists to hold (the credential table is unreachable from a browser) still held. An
+   * arm that fails because somebody protected MORE than it had memorised teaches the next operator to
+   * edit the arm, and that is how a security gate decays into a diff sensor.
+   *
+   * What is asserted now — three parts, each one separately falseable, and each demonstrated false by a
+   * planted removal (matrix in reports/h9-int-ns/ORPHAN-4.md):
+   *
+   *   (a) MEMBERSHIP, as data. Every protected table the gateway DECLARES — its five protected groups —
+   *       plus a FLOOR declared outside the assembly (the credential table this whole gate is about, and
+   *       the personal family read from ncb/personalTables.js, the module the relay and /personal share)
+   *       must be a MEMBER of NEVER_THROUGH_THE_GATEWAY, tested through the shipped predicate
+   *       isBlockedName(NEVER_THROUGH_THE_GATEWAY, t); the assembly must also be a SUPERSET of the union
+   *       of those groups. Set semantics, so array position never matters, a future protected group is
+   *       covered automatically, and the failure names the specific missing table and the group that
+   *       lost it instead of failing opaquely. The floor is what keeps this non-tautological: dropping a
+   *       spread removes the name from the assembly while the floor still demands it.
+   *   (b) EXECUTED REFUSAL — the load-bearing part. The real relay is booted with an allowlist that
+   *       NAMES every protected table (the worst-case deployment: configuration already got it wrong, so
+   *       only the block set stands between the browser and the row) and each protected name is probed on
+   *       every shape the relay serves — list read, read-by-id, create, update, delete, and the anonymous
+   *       /ncb/public-data read. Each must be REFUSED *and* must never appear in the upstream call
+   *       ledger. The ledger is what makes this strictly stronger than the regex it replaces: the regex
+   *       stayed green by construction while a route forwarded a row. A positive control on the same
+   *       instrument (an unprotected table must answer 200 AND reach storage) is required, so a refusal
+   *       is never mistaken for a dead harness.
+   *   (c) NOT REACHABLE BY DEFAULT. No protected name may sit in DEFAULT_TABLES — the list the relay
+   *       serves when the deployment sets no allowlist at all, which is the exact shape of the tournament
+   *       hole documented above — nor in PUBLIC_TABLES, the anonymous family.
+   *
+   * The old `const CREDENTIAL_TABLES = ['system_ai_credentials']` literal is not carried over because it
+   * is REDUNDANT, not because it was dropped: (a) demands the name in the assembly through the group that
+   * declares it, and (b) proves the refusal over the shipped routes whatever that group is called. The
+   * original requirement survives in full — credential blocked on every verb, no client path reaching it —
+   * and the personal family is now covered by this arm too, not only by PERSONAL-6's looser pin.
+   *
+   * NOTE ON SOURCES, reported upstream rather than worked around by editing product code: at a166477 the
+   * gateway exports AUTHORITY_TABLES, TOURNAMENT_TABLES and PERSONAL_TABLES as data but NOT
+   * SERVER_ONLY_TABLES, CREDENTIAL_TABLES or PUBLIC_TABLES. Those three are therefore read as NAME SETS
+   * out of their declarations by declaredNames() below — content, not spelling: order-independent,
+   * addition-tolerant, and fail-closed, since a declaration that cannot be found throws and the arm
+   * reports FAIL instead of quietly shrinking the required set. Exporting them, as the other three
+   * already are, is the upstream change that would make this arm purely data-driven.
+   */
+  {
+    // The gateway loaded as a module, so the arm runs the SHIPPED predicate rather than describing it.
+    const gwMod = require(path.join(ROOT, 'ncb', 'gateway.js'));
+    const GATE_SEAL_KEY = 'orphan4-harness-seal-key-not-a-real-secret-48ch';
+    const GATE_ORIGIN = 'https://gate.test.invalid';
+    const PROBE_ID = '7';
+    const gwSrc = fs.readFileSync(path.join(ROOT, 'ncb', 'gateway.js'), 'utf8');
+
+    /**
+     * Every quoted name inside an array declaration, as a set. Deliberately NOT a literal match on the
+     * declaration: reordering the spreads and adding a further protected group both keep working, while
+     * deleting a name from a group takes it out of what (a) demands be blocked. Comments are dropped
+     * first so prose cannot contribute a name. Fail-closed when the group cannot be found.
+     */
+    const declaredNames = (varName) => {
+      const at = new RegExp(`^const ${varName} = \\[`, 'm').exec(gwSrc);
+      if (!at) throw new Error(`gateway.js no longer declares ${varName} as an array — the protected set is unauditable`);
+      const open = gwSrc.indexOf('[', at.index);
+      let depth = 0; let end = -1;
+      for (let i = open; i < gwSrc.length; i++) {
+        if (gwSrc[i] === '[') depth += 1;
+        else if (gwSrc[i] === ']' && (depth -= 1) === 0) { end = i; break; }
+      }
+      if (end < 0) throw new Error(`unterminated ${varName} declaration in gateway.js`);
+      const body = gwSrc.slice(open + 1, end).split(/\r?\n/).filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+      const names = [...new Set([...body.matchAll(/'([A-Za-z0-9_]+)'/g)].map((m) => m[1]))];
+      if (!names.length) throw new Error(`${varName} declares no names`);
+      return names;
+    };
+
+    let o4 = { ok: false, detail: '' };
+    try {
+      const express = require('express');
+      const { createSessionSeal } = require(path.join(ROOT, 'ncb', 'sessionSeal.js'));
+      const personalNames = require(path.join(ROOT, 'ncb', 'personalTables.js')).PERSONAL_TABLES;
+      if (!Array.isArray(personalNames) || !personalNames.includes('personal_collections')) {
+        throw new Error('ncb/personalTables.js no longer names the personal family');
+      }
+      // Three groups arrive as exported data; two are read from their declarations (see the note above).
+      const EXPORTED = ['AUTHORITY_TABLES', 'TOURNAMENT_TABLES', 'PERSONAL_TABLES'];
+      const FROM_SOURCE = ['SERVER_ONLY_TABLES', 'CREDENTIAL_TABLES'];
+      const missingExport = EXPORTED.filter((g) => !Array.isArray(gwMod[g]) || !gwMod[g].length);
+      if (missingExport.length) throw new Error(`gateway no longer exports group(s) as data: ${missingExport.join(', ')}`);
+      if (typeof gwMod.isBlockedName !== 'function') throw new Error('isBlockedName is no longer exported');
+      if (!Array.isArray(gwMod.NEVER_THROUGH_THE_GATEWAY)) throw new Error('NEVER_THROUGH_THE_GATEWAY is not an array');
+      const groupNames = Object.fromEntries([
+        ...EXPORTED.map((g) => [g, gwMod[g]]),
+        ...FROM_SOURCE.map((g) => [g, declaredNames(g)])
+      ]);
+      const blocked = gwMod.NEVER_THROUGH_THE_GATEWAY;
+
+      // (a) the required set: every declared group, plus the floor named OUTSIDE the gateway.
+      const REQUIRED = [...new Set([CRED, ...personalNames, ...Object.values(groupNames).flat()])];
+      const notBlocked = REQUIRED.filter((t) => !gwMod.isBlockedName(blocked, t));
+      // Which group lost it — the diagnostic the old literal never gave.
+      const droppedGroups = Object.entries(groupNames)
+        .filter(([, names]) => names.some((n) => notBlocked.includes(n)))
+        .map(([g, names]) => `${g}:${names.filter((n) => notBlocked.includes(n)).join('|')}`);
+
+      // (c) the two lists that would make a protected name servable without anybody configuring it.
+      const inDefaults = gwMod.DEFAULT_TABLES.filter((t) => REQUIRED.includes(t));
+      const inPublic = declaredNames('PUBLIC_TABLES').filter((t) => REQUIRED.includes(t));
+
+      // (b) boot the real relay against a recording upstream. Nothing here reaches the network:
+      // fetchImpl is the ledger, and guestRead is the anonymous family's own transport.
+      const ledger = [];
+      const hitLedger = (entry, table) => {
+        let p = entry.url;
+        try { p = decodeURIComponent(new URL(entry.url).pathname); } catch { /* fixture path, not a URL */ }
+        return p.split('/').includes(table);
+      };
+      const fakeUpstream = async (url, init = {}) => {
+        ledger.push({ method: String(init.method || 'GET'), url: String(url) });
+        return new Response(JSON.stringify({ status: 'success', data: [{ id: PROBE_ID, user_id: PLAYER }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } });
+      };
+      const mountEnv = {
+        ...process.env,
+        NCB_SESSION_SEAL_KEY: GATE_SEAL_KEY,
+        NCB_GATEWAY_ALLOWED_ORIGINS: GATE_ORIGIN,
+        // THE WORST-CASE DEPLOYMENT: an operator who named every protected table in the allowlist.
+        NCB_TABLE_ALLOWLIST: [...REQUIRED, 'user_settings'].join(','),
+        AI_QUOTA_RESERVATION_TABLE: 'ai_quota_reservation'
+      };
+      const mounted = gwMod.buildNcbGateway({
+        env: mountEnv,
+        fetchImpl: fakeUpstream,
+        guestRead: async ({ table }) => {
+          ledger.push({ method: 'GUEST', url: `/guest-read/${table}` });
+          return { ok: true, rows: [{ id: PROBE_ID, code: 'GATE-PROBE' }] };
+        }
+      });
+      if (!mounted.configured) throw new Error(`relay mount came up unconfigured: ${mounted.reason}`);
+      const o4App = express();
+      o4App.use(express.json());
+      o4App.use(mounted.router);
+      const o4Server = o4App.listen(0, '127.0.0.1');
+      await new Promise((r) => o4Server.once('listening', r));
+      const BASE = `http://127.0.0.1:${o4Server.address().port}`;
+      const handle = createSessionSeal({ env: mountEnv }).seal({
+        cookie: 'gate-fixture-cookie=1', userId: PLAYER,
+        instance: String(mountEnv.NCB_INSTANCE || ''), email: 'gate@poc.invalid'
+      });
+      const ask = async (method, route) => {
+        const res = await realFetch(`${BASE}${route}`, {
+          method,
+          headers: { Origin: GATE_ORIGIN, 'Content-Type': 'application/json', Authorization: `Bearer ${handle}` },
+          ...(method === 'GET' ? {} : { body: '{}' })
+        });
+        const text = await res.text();
+        let parsed = null; try { parsed = JSON.parse(text); } catch { /* not json */ }
+        return { status: res.status, error: parsed?.error ?? null };
+      };
+      const shapes = (t) => [
+        ['GET', `/ncb/data/read/${t}?limit=1`, 'list'],
+        ['GET', `/ncb/data/read/${t}/${PROBE_ID}`, 'read-by-id'],
+        ['POST', `/ncb/data/create/${t}`, 'create'],
+        ['PUT', `/ncb/data/update/${t}/${PROBE_ID}`, 'update'],
+        ['DELETE', `/ncb/data/delete/${t}/${PROBE_ID}`, 'delete'],
+        ['GET', `/ncb/public-data/read/${t}?id=${PROBE_ID}`, 'public-read']
+      ];
+      const leaks = [];
+      const trace = [];
+      for (const table of REQUIRED) {
+        for (const [method, route, verb] of shapes(table)) {
+          const before = ledger.length;
+          const r = await ask(method, route);
+          const forwarded = ledger.slice(before).filter((e) => hitLedger(e, table));
+          trace.push(`${table}/${verb}=${r.status}/${r.error}`);
+          // It is a refusal only if it is BOTH: refused at the relay and never handed to storage.
+          if (r.status < 400 || forwarded.length) leaks.push(`${table}/${verb}=${r.status}${forwarded.length ? '/FORWARDED' : ''}`);
+        }
+      }
+      // POSITIVE CONTROL on the same instrument: an unprotected table must be SERVED and must REACH
+      // upstream, or every 403 above is a dead harness rather than a block.
+      const ctrlBefore = ledger.length;
+      const ctrl = await ask('GET', '/ncb/data/read/user_settings?limit=1');
+      const control = ctrl.status === 200 && ledger.length > ctrlBefore;
+      await new Promise((r) => o4Server.close(r));
+
+      const credTrace = trace.filter((t) => t.startsWith(`${CRED}/`))
+        .map((t) => `${t.slice(CRED.length + 1).split('=')[0]}=${t.split('=')[1]}`);
+      o4 = {
+        ok: notBlocked.length === 0 && inDefaults.length === 0 && inPublic.length === 0 && leaks.length === 0 && control,
+        detail: `probes=${REQUIRED.length * 6} (${REQUIRED.length} protected x 6 verbs) leaks=${leaks.length}`
+          + ` [${leaks.slice(0, 4).join(' ') || 'none'}]`
+          + ` assemblyMissing=[${notBlocked.join(',') || 'none'}] droppedGroups=[${droppedGroups.join(',') || 'none'}]`
+          + ` credential=[${credTrace.join(' ')}] control=${ctrl.status}/live=${control}`
+          + ` groups=[${Object.keys(groupNames).map((g) => `${g[0]}${groupNames[g].length}`).join(',')}] protected=${REQUIRED.length}`
+          + ` inDEFAULT=[${inDefaults.join(',') || 'none'}] inPUBLIC=[${inPublic.join(',') || 'none'}]`
+      };
+    } catch (err) {
+      o4 = { ok: false, detail: `ORPHAN-4 harness failed closed rather than passing: ${String(err?.message ?? err).slice(0, 170)}` };
+    }
+    check('ORPHAN-4 [EXEC+SRC] the browser gateway refuses every protected table (credential, authority, tournament, personal, server-only) on EVERY verb, so no client path can reach an unreferenced row',
+      o4.ok, o4.detail);
+  }
   gap('ORPHAN-GAP', 'nothing in THIS repo requires the other 12 rows; whether a consumer outside it (an n8n flow, a report, a direct vendor session) reads them is not provable locally — verify by live query before any DELETE, and note that private RLS does not require deleting them');
 }
 
