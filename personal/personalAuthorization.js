@@ -12,6 +12,17 @@
  * proved (stamp any `user_id` on create through the `full` tables) has no analogue here: there is no
  * field to stamp into.
  *
+ * PROVENANCE IS IDENTITY'S SIBLING, AND GETS THE SAME TREATMENT (NOCB ruling M12). The play ledger
+ * used to accept `recorded_hand_id` and `outcome` from the body, check them by SHAPE, and persist
+ * them verbatim — so a direct API caller could file a play pointing at a hand nothing verified and
+ * carrying an outcome nothing recorded. That is the tournament attempt defect in a different column.
+ * Neither field is in the vocabulary any more: a caller that still sends one meets the same
+ * `client_identity_refused` the identity fields meet, and the values the ledger row needs are derived
+ * in the store from the stored board row — the rule the collection id already followed — or persisted
+ * NULL when storage holds no legitimate linkage. `personal/` has no FE caller for `recordPlay`
+ * (measured: reports/h9-docs/PERSONAL-PBN-DECISION2-VERIFICATION.md §2.2), so nothing shipped relied
+ * on the closed door.
+ *
  * A foreign id answers 404 with the SAME body as a missing id (`personal_not_found_or_not_yours`),
  * never 403: on a private-by-default object, confirming that an id exists is itself a leak. The
  * refusal is still SERVER-side — the row is fetched owner-scoped, and no mutation dispatches when
@@ -27,6 +38,10 @@ const { PERSONAL_GATEWAY_REFUSAL } = require('../ncb/personalTables.js');
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const NAME_MAX = 120;
+/** D7 (docs/PERSONAL-PBN-STORAGE-SCHEMA.md §3 `:123`, §7 `:260`): the column is VARCHAR(255) and the
+ * code that writes it was unbounded, so an over-width name either failed the insert or was silently
+ * truncated by the vendor. Bound at the route, refused — never truncated. */
+const SOURCE_FILENAME_MAX = 255;
 const isId = (value) => ID.test(eqOr(value));
 const eqOr = (value) => String(value ?? '').trim();
 
@@ -41,7 +56,10 @@ const PERSONAL_BODY_FIELDS = Object.freeze({
   listAllBoards: { query: ['limit'], body: [] },
   addBoards: { query: [], body: ['boards'] },
   readBoard: { query: [], body: [] },
-  recordPlay: { query: [], body: ['id', 'recorded_hand_id', 'outcome', 'played_at'] },
+  // M12: `recorded_hand_id` and `outcome` are OUT of the play vocabulary — see the header. What is left
+  // is the row's own id and an optional instant; everything the ledger needs to be truthful is read
+  // from storage in personalNcbStore.addPlay.
+  recordPlay: { query: [], body: ['id', 'played_at'] },
   listPlays: { query: ['board_id', 'collection_id'], body: [] }
 });
 
@@ -260,6 +278,12 @@ function createPersonalRouter({ store = null, authenticate }) {
       if (!/^[A-Fa-f0-9]{8,32}$/.test(eqOr(board.deal_fingerprint))) {
         return res.status(400).json({ error: 'bad_request', detail: 'every board needs the canonical deal fingerprint' });
       }
+      // D7: the same field the store writes (`personalNcbStore.js` `[BC.sourceFilename]`), bounded to
+      // the declared column before it is stored. Refused, not truncated — a silently shortened filename
+      // is a search field that no longer names the file the owner uploaded.
+      if (eqOr(board.source?.filename ?? board.source_filename).length > SOURCE_FILENAME_MAX) {
+        return res.status(400).json({ error: 'bad_request', detail: `source_filename is at most ${SOURCE_FILENAME_MAX} characters (board ${eqOr(board.id)})` });
+      }
     }
     const ids = new Set(boards.map((board) => eqOr(board.id)));
     if (ids.size !== boards.length) {
@@ -294,18 +318,28 @@ function createPersonalRouter({ store = null, authenticate }) {
     const boardId = boardIdOf(req, res);
     if (boardId === null) return undefined;
     const body = req2.body ?? {};
-    if (body.recorded_hand_id !== undefined && !isId(eqOr(body.recorded_hand_id))) {
-      return res.status(400).json({ error: 'bad_request', detail: 'recorded_hand_id is invalid' });
-    }
-    if (body.outcome !== undefined && body.outcome !== null && typeof body.outcome !== 'object') {
-      return res.status(400).json({ error: 'bad_request', detail: 'outcome must be an object or absent' });
-    }
+    // M12: there is no longer a shape check for `recorded_hand_id`/`outcome`, because there is no
+    // longer a request field with those names to check — `validateShape` refused the call before this
+    // line ran (`guard` → shape → session → store, in that order). What survives is the authorisation
+    // this route was always for.
+    //
     // PLAY authorisation lives here: the ledger row can only be written against a board the SESSION
-    // owns. The board's collection id is read from storage, never from the request.
+    // owns. The board's collection id is read from storage, never from the request, and M12 put the
+    // hand linkage and the outcome under the same rule (they are derived in personalNcbStore.addPlay,
+    // or persisted NULL).
+    //
+    // `id` and `played_at` keep the handling they always had, deliberately: §6.2
+    // (docs/PERSONAL-PBN-STORAGE-SCHEMA.md:235-242) is an OPEN, UNMEASURED item about the spelling the
+    // RELAY emits (`new Date().toISOString()` — `T`, milliseconds, `Z`) against a vendor `DATETIME`
+    // column. Its first remedy, one throwaway insert on a test instance, is a live NCB operation this
+    // cycle forbids; its second, emitting `YYYY-MM-DD HH:MM:SS` at personalNcbStore.js:107,125,239,282
+    // and at the default below, is a WIRE-FORMAT change to a column the frontend parses with
+    // `new Date(...)` on both the device-local and the server-backed read path — it needs the Greta-side
+    // parse/format decision in the same step, so it belongs to a cross-repo ticket, not to M12. Naming
+    // the item here rather than silently changing it: an unmeasured format guess is how the zero-date
+    // trap §6.2 cites got made in the first place.
     const made = await store.addPlay(ownerId, {
       id: eqOr(body.id), board_id: boardId,
-      recorded_hand_id: eqOr(body.recorded_hand_id) || null,
-      outcome: body.outcome ?? null,
       played_at: eqOr(body.played_at) || new Date().toISOString()
     });
     if (made?.error === 'personal_storage_unavailable') return unavailable(res, made.detail);

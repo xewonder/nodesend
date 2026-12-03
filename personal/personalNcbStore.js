@@ -14,6 +14,8 @@
  *     so a foreign id cannot even be probed for existence;
  *   · writes stamp the owner column HERE, from the session id. A body field named `owner_user_id` or
  *     `user_id` never reaches this store — the route's positive field list refuses it before dispatch.
+ *     The same list refuses play PROVENANCE (NOCB M12): `addPlay` derives the hand linkage and the
+ *     outcome from the stored board row, or persists NULL. See the note above `serverDerivedPlayProvenance`.
  *
  * A refusal never collapses into an empty list, and an unreadable row never becomes `null`:
  * `{ unavailable: true }` is a separate answer so the route can 503 rather than publish "you have no
@@ -270,15 +272,42 @@ function createPersonalNcbStore({ client, schema }) {
 
   // ── play ledger ───────────────────────────────────────────────────────────
 
+  /**
+   * NOCB M12 — the provenance columns are WRITTEN FROM THE STORED BOARD ROW, never from the request,
+   * on exactly the rule `collection_id` already followed (`board[BC.collectionId]` below, and the
+   * comment at the route). The route no longer hands a caller's `recorded_hand_id` or `outcome` down
+   * at all, and this function does not read them even if some future caller does: the values are
+   * derived here from `board`, and today the honest derivation is NULL for both, because
+   *   · `personal_boards` names no recorded hand — its canonical identity is `deal_fingerprint`, a
+   *     content digest of the DEAL, not a `recorded_hands` row id, and `recorded_hands` is not one of
+   *     this store's three table roles (`personalSchema.js` `ROLE_TABLES`, `boardColumns`); mapping a
+   *     fingerprint onto a hand id would need a new role and a cross-family read, i.e. the recording
+   *     redesign this ruling explicitly excludes;
+   *   · `outcome_json` is a DISPLAY copy whose authoritative record stays in `recorded_hands`
+   *     (docs/PERSONAL-PBN-STORAGE-SCHEMA.md §4), which this store cannot consult. The board's
+   *     `source_json` carries the CONTRACT/RESULT of the imported fixture, not of the play being
+   *     filed, so copying it would invent a result the session never recorded.
+   * A nullable column the relay fills with NULL is a known unknown the client renders as "hand no
+   * longer kept"; a column it fills from the browser is the defect. When a server-observed recording
+   * event establishes the link, the mapping belongs in `serverDerivedPlayProvenance`, and nowhere else.
+   */
+  function serverDerivedPlayProvenance(board) {
+    // `board` is the only authority this function may read. It is consulted by name so that adding a
+    // legitimate linkage column later cannot slip past the decision recorded above.
+    void board;
+    return { recordedHandId: null, outcome: null };
+  }
+
   async function addPlay(ownerId, play) {
     const board = await getBoard(ownerId, play.board_id);
     if (board?.unavailable) return { error: 'personal_storage_unavailable', detail: board.reason };
     if (!board) return null; // the board is not the caller's — no ledger row for a stranger's deal
+    const provenance = serverDerivedPlayProvenance(board);
     const row = {
       [PC.id]: eq(play.id), [PC.boardId]: eq(play.board_id),
       [PC.collectionId]: eq(board[BC.collectionId]),
-      [PC.recordedHandId]: eq(play.recorded_hand_id) || null,
-      [PC.outcomeJson]: play.outcome ? JSON.stringify(play.outcome) : null,
+      [PC.recordedHandId]: provenance.recordedHandId,
+      [PC.outcomeJson]: provenance.outcome === null || provenance.outcome === undefined ? null : JSON.stringify(provenance.outcome),
       [PC.playedAt]: eq(play.played_at) || new Date().toISOString(),
       [OWNER]: eq(ownerId)
     };

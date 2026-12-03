@@ -20,6 +20,16 @@
 // new gateway transport module from the h2-d-pbn clone and drives the whole private-library
 // lifecycle through them over this same HTTP server. The contract is tested where it is written.
 //
+// NOCB M12 (reports/h9-docs/PERSONAL-PBN-DECISION2-VERIFICATION.md §2 — the ledger took
+// `recorded_hand_id`/`outcome` from the body, checked them by shape, and persisted both verbatim) is
+// measured here in two independent layers, and each layer has its own plant: the request vocabulary
+// (arms 2j/2j2/2j3/10j, plant P8 re-opens the allow-list) and the store's derivation (arm 2k3, plant
+// P9 restores the argument reads). Arms 2k and 6r hold the two things the repair must NOT break: the
+// storage-derived owner/scope of the row, and the server-side played_at default. Ruling D7's
+// one unbounded width is measured by 6p/6p2, with plant P10 removing the bound. The plants live in
+// verify-personal-isolation-plants.mjs, which mutates the shipped source, re-runs THIS gate as a child,
+// names the arms that must go red, and puts the bytes back.
+//
 //   node verify-personal-library-gateway.mjs
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -346,14 +356,46 @@ let playRowSeen = null;
   check('2i rename → 200 and the vendor row changed', renamed.status === 200 && renamed.body.data?.name === 'Kitchen sets'
     && REGISTRY.personal_collections.rows[0].name === 'Kitchen sets', JSON.stringify(renamed.body).slice(0, 160));
 
-  const play = await call('POST', '/personal/boards/plb_b7/plays', { body: { id: 'plh_p1', recorded_hand_id: 'rh-77', outcome: { contract: '4S', score: 420 }, played_at: '2026-12-01T10:00:00.000Z' } });
+  // ── NOCB M12: the play ledger accepts no browser-named provenance ─────────
+  /* The route used to take `recorded_hand_id` and `outcome` from the body, check the pointer by SHAPE
+   * only and the outcome only as "object or absent", then persist BOTH verbatim: a direct API caller
+   * could file a play pointing at a hand nothing verified, carrying a result nothing recorded. The
+   * shipped FE has no caller for recordPlay at all (reports/h9-docs/PERSONAL-PBN-DECISION2-
+   * VERIFICATION.md §2.2), so closing the door breaks no user flow — and 2j/2j2/2j3 now measure the
+   * closed door. Plant P8 re-opens the allow-list and reddens 2j/2j2/2j3; plant P9 restores the old
+   * store-side reads and reddens 2k3. */
+  const claimed = await call('POST', '/personal/boards/plb_b7/plays', { body: { id: 'plh_claimed', recorded_hand_id: 'rh-77', outcome: { contract: '4S', score: 420 }, played_at: '2026-12-01T10:00:00.000Z' } });
+  check('2j NOCB M12 a caller-supplied recorded_hand_id/outcome is REFUSED BY NAME before the session is read (the old 201-with-verbatim-pointer is now a 400), and NOTHING is written',
+    claimed.status === 400 && claimed.body.error === 'client_identity_refused'
+      && claimed.text.includes('body.recorded_hand_id') && claimed.text.includes('body.outcome')
+      && REGISTRY.personal_board_plays.rows.length === 0, JSON.stringify(claimed.body).slice(0, 240));
+  const claimedNull = await call('POST', '/personal/boards/plb_b7/plays', { body: { id: 'plh_claimed_null', recorded_hand_id: null, outcome: null } });
+  check('2j2 the allow-list governs PRESENCE, not value: a null-valued claim is still a claim, so the shipped transport body (which always names both keys) is refused too — the field vocabulary is gone, not merely defaulted',
+    claimedNull.status === 400 && claimedNull.body.error === 'client_identity_refused'
+      && REGISTRY.personal_board_plays.rows.length === 0, JSON.stringify(claimedNull.body).slice(0, 200));
+  const claimedOutcome = await call('POST', '/personal/boards/plb_b7/plays', { body: { id: 'plh_claimed_outcome', outcome: { contract: '7NT', score: 2220, hands: { North: 'browser-composed' } } } });
+  check('2j3 an outcome alone is refused too, so no browser-composed result — however well-formed, and even smuggled inside the outcome object — can reach outcome_json',
+    claimedOutcome.status === 400 && claimedOutcome.body.error === 'client_identity_refused'
+      && REGISTRY.personal_board_plays.rows.length === 0, JSON.stringify(claimedOutcome.body).slice(0, 200));
+
+  const play = await call('POST', '/personal/boards/plb_b7/plays', { body: { id: 'plh_p1', played_at: '2026-12-01T10:00:00.000Z' } });
   playRowSeen = REGISTRY.personal_board_plays.rows[0] ?? null;
-  check('2j recording a completed play → 201; the ledger stores a POINTER (recorded_hand_id) and NO deal',
+  check('2k the allowed play call still files a ledger row, OWNED and SCOPED from storage (session id, and the board\'s collection id — never a body field), and its provenance is storage-derived: recorded_hand_id NULL and outcome_json NULL, never the value 2j tried to claim, and NO deal payload',
     play.status === 201 && REGISTRY.personal_board_plays.rows.length === 1
-      && REGISTRY.personal_board_plays.rows[0].recorded_hand_id === 'rh-77'
-      && !('hands_json' in REGISTRY.personal_board_plays.rows[0]), JSON.stringify(REGISTRY.personal_board_plays.rows[0]).slice(0, 220));
-  check('2k the ledger row was OWNED and SCOPED from storage: session id, and the board\'s collection id — not a body field',
-    playRowSeen?.owner_user_id === '101' && playRowSeen?.collection_id === COLL, JSON.stringify(playRowSeen).slice(0, 200));
+      && playRowSeen?.owner_user_id === '101' && playRowSeen?.collection_id === COLL
+      && playRowSeen.recorded_hand_id === null && playRowSeen.outcome_json === null
+      && playRowSeen.played_at === '2026-12-01T10:00:00.000Z'
+      && !('hands_json' in playRowSeen), JSON.stringify(playRowSeen).slice(0, 240));
+  // DEFENCE IN DEPTH one layer BELOW the route: `addPlay` must ignore a provenance argument even when
+  // no HTTP allow-list stands in front of it, so a future caller inside the relay cannot re-open M12.
+  const storeLevel = await personalMount.store.addPlay('101', { id: 'plh_store_probe', board_id: 'plb_b7', recorded_hand_id: 'rh-injected', outcome: { contract: '6S', score: 980 } });
+  const storeLevelRow = REGISTRY.personal_board_plays.rows.find((r) => r.id === 'plh_store_probe') ?? null;
+  REGISTRY.personal_board_plays.rows = REGISTRY.personal_board_plays.rows.filter((r) => r.id !== 'plh_store_probe');
+  check('2k3 the store itself drops a provenance argument handed to it directly (route bypassed): the written row carries NULL where the caller named rh-injected — the derivation lives below the request boundary, not only at it',
+    storeLevel?.row?.recorded_hand_id === null && storeLevel?.row?.outcome_json === null
+      && storeLevelRow?.recorded_hand_id === null && storeLevelRow?.collection_id === COLL
+      && !REGISTRY.personal_board_plays.rows.some((r) => r.recorded_hand_id === 'rh-injected'),
+    JSON.stringify(storeLevel?.row ?? storeLevel).slice(0, 220));
 
   const plays = await call('GET', '/personal/plays');
   check('2l the owner lists their play history', plays.body.data?.length === 1 && plays.body.data[0].board_id === 'plb_b7', JSON.stringify(plays.body).slice(0, 160));
@@ -408,7 +450,9 @@ let playRowSeen = null;
   check('3f MODIFYING (board import into) a private collection: refused, and NO row was added',
     foreignImport.status === 404 && REGISTRY.personal_boards.rows.length === 3 && !REGISTRY.personal_boards.rows.some((r) => r.id === 'plb_evil'),
     JSON.stringify(foreignImport.body).slice(0, 160));
-  const foreignPlay = await call('POST', '/personal/boards/plb_b7/plays', { token: 'tok-userB', body: { id: 'plh_evil', recorded_hand_id: 'rh-x' } });
+  // The body carries ONLY allow-listed fields: a claim would be refused pre-dispatch (arm 2j) and the
+  // 400-vs-400 comparison would say nothing about ownership. This arm measures the OWNER gate.
+  const foreignPlay = await call('POST', '/personal/boards/plb_b7/plays', { token: 'tok-userB', body: { id: 'plh_evil', played_at: '2026-12-02T08:00:00.000Z' } });
   check('3g PLAYING (recording a play on) a private board: refused, and the ledger is untouched',
     foreignPlay.status === 404 && REGISTRY.personal_board_plays.rows.length === 1 && !REGISTRY.personal_board_plays.rows.some((r) => r.id === 'plh_evil'),
     JSON.stringify(foreignPlay.body).slice(0, 160));
@@ -592,6 +636,38 @@ let playRowSeen = null;
   check('6m a delete the vendor accepts but IGNORES is reported as personal_delete_incomplete (read-back proves it) — no silent success',
     doomedDelete.status === 500 && doomedDelete.body.error === 'personal_delete_incomplete' && (doomedDelete.body.failures ?? []).length >= 1,
     JSON.stringify(doomedDelete.body).slice(0, 220));
+  // ── D7 (docs/PERSONAL-PBN-STORAGE-SCHEMA.md §3 `:123` and §7 check `:260`): the width the code
+  // did not bound. The other three D7 widths were already held in code — collection name at
+  // personalAuthorization.js NAME_MAX, board_number at tournamentBoardValidator MAX_BOARD_NUMBER_CHARS,
+  // deal_fingerprint by the route's own {8,32} regex — and are measured by arms 4f/6e/6g. `source_filename`
+  // was the outstanding one. Refused, never truncated: a silently shortened name is a search field that
+  // no longer names the file the owner uploaded. Plant P10 removes the bound and reddens 6p.
+  // A collection of its own: plc_second was consumed by 6m's delete, and its rows are cleaned below.
+  const widthColl = await call('POST', '/personal/collections', { body: { id: 'plc_width', name: 'Width subject' } });
+  const wideBoard = personalBoard('plb_wide', '70', 20); wideBoard.source.filename = 'x'.repeat(256);
+  const wideRefused = await call('POST', '/personal/collections/plc_width/boards', { body: { boards: [wideBoard] } });
+  check('6p D7 a source_filename wider than the declared VARCHAR(255) is refused at the route — named, not truncated, and nothing stored',
+    widthColl.status === 201 && wideRefused.status === 400 && wideRefused.body.error === 'bad_request'
+      && /source_filename/.test(wideRefused.text) && /255/.test(wideRefused.text)
+      && !REGISTRY.personal_boards.rows.some((r) => r.id === 'plb_wide'), JSON.stringify(wideRefused.body).slice(0, 200));
+  const edgeBoard = personalBoard('plb_edge', '71', 21); edgeBoard.source.filename = 'z'.repeat(251) + '.pbn';
+  const edgeOk = await call('POST', '/personal/collections/plc_width/boards', { body: { boards: [edgeBoard] } });
+  check('6p2 the bound IS the column width and nothing tighter: a 255-character name is stored verbatim, so the route adds no undocumented ceiling of its own',
+    edgeOk.status === 201 && REGISTRY.personal_boards.rows.find((r) => r.id === 'plb_edge')?.source_filename === 'z'.repeat(251) + '.pbn',
+    JSON.stringify(edgeOk.body).slice(0, 160));
+  REGISTRY.personal_collections.rows = REGISTRY.personal_collections.rows.filter((r) => r.id !== 'plc_width');
+  REGISTRY.personal_boards.rows = REGISTRY.personal_boards.rows.filter((r) => r.collection_id !== 'plc_width');
+
+  // ── played_at is NOT part of M12 and must survive it: an instant the caller names is honoured, and an
+  // absent one is still stamped by the relay rather than left empty.
+  const beforeDefault = new Date();
+  const defaultPlay = await call('POST', '/personal/boards/plb_s1/plays', { body: { id: 'plh_default' } });
+  const defaultRow = REGISTRY.personal_board_plays.rows.find((r) => r.id === 'plh_default');
+  check('6r with no played_at in the body the ledger row still gets a SERVER-side UTC instant (the recordPlay default path survived M12 unchanged), alongside storage-derived NULL provenance',
+    defaultPlay.status === 201 && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(String(defaultRow?.played_at))
+      && Math.abs(Date.parse(defaultRow.played_at) - beforeDefault.getTime()) < 120000
+      && defaultRow.recorded_hand_id === null && defaultRow.outcome_json === null, JSON.stringify(defaultRow).slice(0, 200));
+
   // clear the stuck rows the ignored deletes left, scoped to THIS collection only
   REGISTRY.personal_collections.rows = REGISTRY.personal_collections.rows.filter((r) => r.id !== 'plc_second');
   REGISTRY.personal_boards.rows = REGISTRY.personal_boards.rows.filter((r) => r.collection_id !== 'plc_second');
@@ -772,13 +848,26 @@ if (!fs.existsSync(path.join(feRoot, 'src/services/personalPbnGatewayTransport.j
   check('10i an INTERRUPTED play leaves no history row and the board is still listed for a fresh start (recovery state)',
     interrupted.ok === true && historyAfterInterrupt.plays.length === 0, JSON.stringify(historyAfterInterrupt).slice(0, 140));
 
+  /* NOCB M12, measured through the SHIPPED transport rather than asserted: the frontend's addPlay
+   * always names `recorded_hand_id` and `outcome` in the body (personalPbnGatewayTransport.js:165-168),
+   * so the closed allow-list refuses the whole call. The play-slice therefore cannot file browser-claimed
+   * provenance from the client side either — and its Greta-side follow-up is to stop sending the keys. */
   const completed = await libA.recordPlay({ boardId: target.id, recordedHandId: 'rh-live-1', outcome: { contract: '3NT', score: 600 } });
-  const history = await libA.listPlayHistory({});
-  check('10j the COMPLETED play records one pointer row; history lists it newest-first',
-    completed.ok === true && history.plays.length === 1 && history.plays[0].recordedHandId === 'rh-live-1', JSON.stringify(history).slice(0, 200));
+  check('10j NOCB M12 through the REAL transport: the shipped domain cannot file a browser-named pointer or outcome — the call is refused and no row carries rh-live-1',
+    completed.ok === false && !REGISTRY.personal_board_plays.rows.some((r) => r.recorded_hand_id === 'rh-live-1')
+      && REGISTRY.personal_board_plays.rows.filter((r) => r.collection_id === made.collection.id).length === 0,
+    JSON.stringify({ ok: completed.ok, reason: completed.reason ?? '', code: completed.error ?? '' }).slice(0, 200));
 
-  // replay eligibility shape: the ledger points at the hand, the domain does not decide replay
-  check('10k the ledger row is a POINTER (recordedHandId) with no deal payload — replay eligibility stays replayEligibility.js\'s decision',
+  // The ledger itself still works, when the row is established the way the route now allows: provenance
+  // from storage, an optional instant from the caller. Read back through the SAME domain stack.
+  const serverPlay = await call('POST', `/personal/boards/${target.id}/plays`, { token: 'tok-userA', body: { id: 'plh_live_1', played_at: '2026-12-02T09:00:00.000Z' } });
+  const history = await libA.listPlayHistory({});
+  check('10j2 a storage-derived play filed through the allowed vocabulary is recorded once and listed by the domain, newest-first, with recordedHandId NULL (never the client claim)',
+    serverPlay.status === 201 && history.ok === true && history.plays.length === 1 && history.plays[0].recordedHandId === null,
+    JSON.stringify(history).slice(0, 200));
+
+  // replay eligibility shape: the ledger stores no deal, the domain does not decide replay
+  check('10k the ledger row carries NO deal payload — replay eligibility stays replayEligibility.js\'s decision, and it is reached by a pointer the SERVER holds, not one the browser named',
     history.plays.length === 1 && !JSON.stringify(history.plays[0]).includes('North'), JSON.stringify(history.plays[0]).slice(0, 180));
 
   // a NEW "device": fresh adapter, same session, reads the server-backed library back
@@ -791,12 +880,17 @@ if (!fs.existsSync(path.join(feRoot, 'src/services/personalPbnGatewayTransport.j
   const libB = library.createPersonalPbnLibrary({ repository: mkRepo('tok-userB', '202'), viewerIdProvider: () => '202' });
   const bStolenBoard = await libB.getBoard({ boardId: target.id });
   const bStolenPlay = await libB.recordPlay({ boardId: target.id, recordedHandId: 'rh-stolen' });
+  // The domain call above is now refused on the FIELD gate (P-M12), which would leave this arm measuring
+  // a refusal that has nothing to do with ownership. So the ownership gate is asked separately, with a
+  // body the route accepts: a foreign session still gets the not-found 404, and still mints no row.
+  const bAllowedPlay = await call('POST', `/personal/boards/${target.id}/plays`, { token: 'tok-userB', body: { id: 'plh_b_allowed' } });
   const bDelete = await libB.confirmDeleteCollection({ collectionId: made.collection.id, confirmPhrase: 'Renamed live' });
   const bBrowse = await libB.listBoards({ collectionId: made.collection.id });
-  check('10m through the DOMAIN stack user B gets not_found for read, and NO play/history row for another account\'s board',
+  check('10m through the DOMAIN stack user B gets not_found for read, no play row by the transport path, and the ALLOWED-body play call is still a 404 that mints nothing (ownership is measured, not the field gate)',
     bStolenBoard.ok === false && bStolenBoard.reason === 'not_found'
-      && bStolenPlay.ok === false && !REGISTRY.personal_board_plays.rows.some((r) => r.recorded_hand_id === 'rh-stolen'),
-    JSON.stringify({ b: bStolenBoard.reason, p: bStolenPlay.reason ?? bStolenPlay.ok }).slice(0, 200));
+      && bStolenPlay.ok === false && !REGISTRY.personal_board_plays.rows.some((r) => r.recorded_hand_id === 'rh-stolen')
+      && bAllowedPlay.status === 404 && !REGISTRY.personal_board_plays.rows.some((r) => r.id === 'plh_b_allowed'),
+    JSON.stringify({ b: bStolenBoard.reason, p: bStolenPlay.reason ?? bStolenPlay.ok, a: bAllowedPlay.status }).slice(0, 200));
   check('10n and the domain-level delete of A\'s collection by B fails with the phrase ALREADY known — the server still refuses',
     bDelete.ok === false && bDelete.reason === 'not_found' && REGISTRY.personal_collections.rows.some((r) => r.id === made.collection.id),
     JSON.stringify(bDelete).slice(0, 160));
@@ -959,7 +1053,7 @@ if (!fs.existsSync(path.join(feRoot, 'src/services/personalPbnGatewayTransport.j
   const OB = 'plb_oracle_real';
   const seeded = await call('POST', '/personal/collections', { token: 'tok-userA', body: { id: OC, name: 'Oracle subject' } });
   const seededBoards = await call('POST', `/personal/collections/${OC}/boards`, { token: 'tok-userA', body: { boards: [personalBoard(OB, '900', 17)] } });
-  const seededPlay = await call('POST', `/personal/boards/${OB}/plays`, { token: 'tok-userA', body: { id: 'plh_oracle_seed', recorded_hand_id: 'rh-oracle-seed' } });
+  const seededPlay = await call('POST', `/personal/boards/${OB}/plays`, { token: 'tok-userA', body: { id: 'plh_oracle_seed' } });
   check('13p POSITIVE CONTROL — the oracle subject exists and its owner can read all three rows (without this, every 404 below would be vacuous)',
     seeded.status === 201 && seededBoards.status === 201 && seededPlay.status === 201
       && (await call('GET', `/personal/collections/${OC}`, { token: 'tok-userA' })).status === 200
@@ -982,7 +1076,7 @@ if (!fs.existsSync(path.join(feRoot, 'src/services/personalPbnGatewayTransport.j
     // A payload the route ACCEPTS on the way to the ownership decision — one that fails shape
     // validation first would compare two 400s and prove nothing about 404 identity. GET carries none.
     const body = method === 'POST' && template.endsWith('/boards') ? { boards: [personalBoard('plb_oracle_probe', '901', 19)] }
-      : method === 'POST' ? { id: 'plh_oracle_probe', recorded_hand_id: 'rh-oracle-probe' }
+      : method === 'POST' ? { id: 'plh_oracle_probe' }
         : method === 'PATCH' ? { name: 'probe' } : method === 'DELETE' ? { confirm_name: 'Oracle subject' } : undefined;
     // the real id is one that EXISTS and belongs to 101; the fake one never existed anywhere
     const realId = template.includes('boards/{id}') || template.includes('plays?board_id') ? OB : OC;

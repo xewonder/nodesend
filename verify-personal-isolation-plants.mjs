@@ -4,7 +4,7 @@
  * PERSONAL-LIBRARY ISOLATION — NEGATIVE-CONTROL PLANT RUNNER (AGENT D, h3)
  *
  * A green gate is only evidence if it can go red. `verify-personal-library-gateway.mjs` answers
- * 114/114, so every refusal it reports could in principle be an artifact of the mock. This runner
+ * 123/123, so every refusal it reports could in principle be an artifact of the mock. This runner
  * settles that by MUTATING THE SHIPPED SOURCE, re-running the SAME gate as a child process, and
  * requiring the NAMED arms to fail. Then it restores the original BYTES and proves restoration two
  * ways: the SHA-256 of every touched file must equal the pre-plant digest, and `git status` must be
@@ -121,6 +121,43 @@ const PLANTS = [
   if (spec) return null;`,
     expect: ['4d', '4e', '14d', '14f'],
     why: 'the identity-smuggling arms assert a NAMED refusal; silently ignoring the field is the weaker behaviour they exist to catch'
+  },
+  {
+    // NOCB M12, layer ONE of two: the request vocabulary. Re-open the play allow-list and the ledger
+    // again accepts a caller-named provenance claim, which is what arms 2j/2j2/2j3/10j now refuse.
+    id: 'P8',
+    file: 'personal/personalAuthorization.js',
+    label: 'the recordPlay allow-list takes recorded_hand_id and outcome back from the body (the pre-M12 field vocabulary)',
+    anchor: `  recordPlay: { query: [], body: ['id', 'played_at'] },`,
+    mutant: `  recordPlay: { query: [], body: ['id', 'recorded_hand_id', 'outcome', 'played_at'] },`,
+    expect: ['2j', '2j2', '2j3', '10j'],
+    why: 'M12 is closed by refusing those fields before dispatch; put them back on the allow-list and the same calls answer 201 instead of the named refusal, so the arms that grade the closure must go red'
+  },
+  {
+    // NOCB M12, layer TWO: the store. The route no longer hands provenance down, so this plant is the
+    // one that asks whether the derivation REALLY lives below the request boundary — arm 2k3 reaches
+    // addPlay directly, past the allow-list, and must still see NULL.
+    id: 'P9',
+    file: 'personal/personalNcbStore.js',
+    label: 'addPlay reads provenance off its argument again instead of deriving it from the stored board row',
+    anchor: `      [PC.recordedHandId]: provenance.recordedHandId,
+      [PC.outcomeJson]: provenance.outcome === null || provenance.outcome === undefined ? null : JSON.stringify(provenance.outcome),`,
+    mutant: `      [PC.recordedHandId]: eq(play.recorded_hand_id) || null,
+      [PC.outcomeJson]: play.outcome ? JSON.stringify(play.outcome) : null,`,
+    expect: ['2k3'],
+    why: 'the closure is meant to hold even for a caller inside the relay that bypasses the route; restoring the argument reads lands a named pointer in the vendor row and 2k3 reddens'
+  },
+  {
+    // Ruling D7, the one width the personal code did not bound.
+    id: 'P10',
+    file: 'personal/personalAuthorization.js',
+    label: 'the route-side source_filename bound is removed (the pre-D7 unbounded write path)',
+    anchor: `      if (eqOr(board.source?.filename ?? board.source_filename).length > SOURCE_FILENAME_MAX) {
+        return res.status(400).json({ error: 'bad_request', detail: \`source_filename is at most \${SOURCE_FILENAME_MAX} characters (board \${eqOr(board.id)})\` });
+      }`,
+    mutant: `      void SOURCE_FILENAME_MAX; // plant P10: the D7 bound is gone, the field is stored however wide it is`,
+    expect: ['6p'],
+    why: 'arm 6p is the over-width import; without the bound the row is accepted, which is exactly the vendor-side truncation-or-refusal D7 was raised to prevent'
   }
 ];
 
