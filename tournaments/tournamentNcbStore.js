@@ -898,7 +898,18 @@ function createTournamentNcbStore({ client, schema, clubBridge, handBridge = nul
      * always required, so a deployment that has not migrated yet — where no row can be open, because no
      * row can be started — groups exactly the rows it grouped before. */
     const filed = read.rows.filter((row) => eq(row[C.attempts.recordedHandId]) !== '');
-    for (const row of filed) {
+    /* UNKNOWN PROVENANCE FAILS CLOSED, AND SAYS SO. Where the deployment records provenance, a filed row
+     * the server did not start — a hand-authored row, a pre-migration import, anything whose source column
+     * says it is not a `server_start` — is NOT counted as an attempt. Standings are completion-based over
+     * attempt rows, so counting a row this relay cannot attribute would be the same guess the retired
+     * "absent means tournament" default was. It is excluded AND counted, because a roster that quietly
+     * dropped a person would be an invented one. With the columns undeclared no row can be open or
+     * unattributed, so what this groups is exactly what it grouped before. */
+    const verifiable = PROVENANCE_ON
+      ? filed.filter((row) => eq(row[C.attempts.provenanceSource]) === 'server_start')
+      : filed;
+    const unverifiedRows = filed.length - verifiable.length;
+    for (const row of verifiable) {
       const player = eq(row[C.attempts.userId]);
       if (player === '') { unattributed += 1; continue; }
       const boardNumber = eq(row[C.attempts.boardNumber]);
@@ -907,7 +918,7 @@ function createTournamentNcbStore({ client, schema, clubBridge, handBridge = nul
       if (boardNumber !== '') entry.boards.add(boardNumber);
       byPlayer.set(player, entry);
     }
-    const total = filed.length;
+    const total = verifiable.length;
     const participants = [...byPlayer.values()]
       .map((entry) => {
         const boardsCompleted = entry.boards.size;
@@ -929,6 +940,10 @@ function createTournamentNcbStore({ client, schema, clubBridge, handBridge = nul
       participants,
       total_players: participants.length,
       attempt_rows: total,
+      // Filed rows this relay cannot attribute to a server-authorized start. Reported rather than dropped
+      // in silence: an admin who sees `attempt_rows: 1, unverified_rows: 3` knows storage holds rows the
+      // migration did not authorize, which is a fact, while a roster that just ignored them is a lie.
+      unverified_rows: unverifiedRows,
       unattributed,
       truncated: total >= schema.rowLimit,
       // The roster answers completion, not outcome: scores live in the gameplay layer's recorded
@@ -1196,13 +1211,27 @@ function createTournamentNcbStore({ client, schema, clubBridge, handBridge = nul
       const divergence = attemptProvenanceDivergence(existing.row, {
         ...scope,
         provenanceSource: 'server_start',
-        provenanceState: 'authorized',
         recordedHandId: eq(existing.row[C.attempts.recordedHandId])
       });
       if (divergence.length > 0) {
         return {
           error: 'attempt_identity_unverified',
           detail: `the stored start row does not hold the identity this request authorized (divergent column(s): ${divergence.join(', ')}); no start is reported and nothing was deleted`,
+          retryable: false,
+          requires: 'operator'
+        };
+      }
+      // STATE AGAINST HAND ID, the same contradiction test the bind applies: a row this lifecycle wrote is
+      // `authorized` with no recording or `recorded` with one, and anything else was changed by something
+      // outside this relay. The state is refused BEFORE the filed-row answer below, so a row that claims to
+      // be recorded without a recording cannot be re-opened by starting it again.
+      const rowState = eq(existing.row[C.attempts.provenanceState]);
+      const contradiction = (rowState === 'authorized') !== (eq(existing.row[C.attempts.recordedHandId]) === '')
+        || !PROVENANCE.state.includes(rowState);
+      if (contradiction) {
+        return {
+          error: 'attempt_identity_unverified',
+          detail: `the stored row for this player and board carries a lifecycle state this relay never writes for it (${rowState || 'empty'}); it is neither reported as an authorized start nor re-opened, and nothing was changed`,
           retryable: false,
           requires: 'operator'
         };
@@ -1220,14 +1249,6 @@ function createTournamentNcbStore({ client, schema, clubBridge, handBridge = nul
         return {
           error: 'board_deal_changed',
           detail: `the open start on board ${scope.boardNumber} was authorized against a deal that is no longer the stored one (the set was re-imported or edited); re-starting would file a play of one board's deal under another's identity, so it is refused; file the attempt on a fresh start after the operator clears this row`,
-          retryable: false,
-          requires: 'operator'
-        };
-      }
-      if (eq(existing.row[C.attempts.provenanceState]) !== 'authorized') {
-        return {
-          error: 'attempt_identity_unverified',
-          detail: `the stored start row is in a lifecycle state this relay never writes (${eq(existing.row[C.attempts.provenanceState]) || 'empty'}); it is not reported as an authorized start and nothing was changed`,
           retryable: false,
           requires: 'operator'
         };
@@ -1344,13 +1365,30 @@ function createTournamentNcbStore({ client, schema, clubBridge, handBridge = nul
     const startDivergence = attemptProvenanceDivergence(start, {
       ...scope,
       provenanceSource: 'server_start',
-      provenanceState: 'recorded',
       recordedHandId: eq(start[C.attempts.recordedHandId])
     });
     if (startDivergence.length > 0) {
       return {
         error: 'attempt_identity_unverified',
         detail: `the start row this submission was bound to does not hold the identity this request authorized (divergent column(s): ${startDivergence.join(', ')}); nothing is reported and nothing was deleted`,
+        retryable: false,
+        requires: 'operator'
+      };
+    }
+    /* THE STATE HAS TO AGREE WITH THE HAND ID, and this is the check that makes "unknown provenance fails
+     * closed" a property of the row rather than of a code path. `authorized` with a hand id, `recorded`
+     * without one, and any value the relay never writes are all contradictions: something other than this
+     * lifecycle changed the row, so it is not an authorization this request may complete. They are refused
+     * as a group, with the state NAMED but no other column's value echoed, because a divergent row can
+     * hold another player's identifiers. */
+    const startState = eq(start[C.attempts.provenanceState]);
+    const stateContradiction = (startState === 'authorized' && eq(start[C.attempts.recordedHandId]) !== '')
+      || (startState === 'recorded' && eq(start[C.attempts.recordedHandId]) === '')
+      || !PROVENANCE.state.includes(startState);
+    if (stateContradiction) {
+      return {
+        error: 'attempt_identity_unverified',
+        detail: `the row this submission was bound to carries a lifecycle state this relay never writes for it (${startState || 'empty'}), so it is not a server-authorized start; nothing is reported and nothing was deleted; an operator has to decide what that row is`,
         retryable: false,
         requires: 'operator'
       };
@@ -1400,16 +1438,28 @@ function createTournamentNcbStore({ client, schema, clubBridge, handBridge = nul
       handVerified = true;
       handScope = resolved.board_ref ?? resolved.boardRef ?? null;
     }
-    if (handScope) {
-      const namedTournament = eq(handScope.tournament_id ?? handScope.tournamentId);
-      const namedBoard = eq(handScope.board_number ?? handScope.boardNumber);
-      const namedClub = eq(handScope.club_id ?? handScope.clubId);
-      const namedCollection = eq(handScope.collection_id ?? handScope.collectionId);
-      const foreignScope = (namedTournament !== '' && namedTournament !== scope.tournamentId)
-        || (namedBoard !== '' && namedBoard !== scope.boardNumber)
-        || namedClub !== '' || namedCollection !== '';
-      const missingScope = namedTournament === '' || namedBoard === '';
-      if (foreignScope || missingScope) {
+    if (handBridge) {
+      const namedTournament = handScope ? eq(handScope.tournament_id ?? handScope.tournamentId) : '';
+      const namedBoard = handScope ? eq(handScope.board_number ?? handScope.boardNumber) : '';
+      const namesAnotherFamily = handScope
+        ? eq(handScope.club_id ?? handScope.clubId) !== '' || eq(handScope.collection_id ?? handScope.collectionId) !== ''
+        : false;
+      const mismatch = !handScope
+        || namedTournament === '' || namedBoard === ''
+        || namesAnotherFamily
+        || namedTournament !== scope.tournamentId
+        || namedBoard !== scope.boardNumber;
+      if (mismatch) {
+        /* A recording that does not identify THIS tournament and THIS board is not the other half of the
+         * provenance, whatever else is true about it — including the case where it is the caller's own hand
+         * from their personal library or an ordinary random game and simply names no board at all. That is
+         * the shape of "a hand from somewhere else, filed here", which is the incident this path exists to
+         * prevent, so the absence is refused rather than read as consent.
+         *
+         * The consequence is stated plainly because it is a deployment decision: configuring a hand bridge
+         * means requiring the recording to carry a resolvable board reference. A deployment whose recorded
+         * hands carry none must leave the bridge unwired and accept `provenance_hand:'unverified'` —
+         * origin still proven by the start row, the recording relationship honestly not claimed. */
         return {
           error: 'recorded_hand_scope_mismatch',
           detail: 'the recorded hand named by this submission does not identify the tournament and board this session was authorized to play, so it is not filed as that board\u2019s attempt; the authorized start remains open',
