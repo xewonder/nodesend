@@ -33,7 +33,10 @@
  *   H9  the measured residual: the attempts relay is an existence oracle over TOURNAMENTS today
  *       (404 absent vs 403 private-foreign), and neither answer speaks club vocabulary;
  *   H10 the closed set of refusal pairs both doors can emit, so an unlisted new refusal — the
- *       usual shape of an accidentally-added oracle — reddens this gate.
+ *       usual shape of an accidentally-added oracle — reddens this gate. Since 2026-12-03 it also
+ *       demands its OWN coverage: the attempt door's ownership axis AND its draft/published status
+ *       axis must both appear in the observed set, because a closed set over a set of probes that
+ *       never reached a branch cannot make that branch safe.
  *
  *   node verify-club-attempt-provenance.mjs
  */
@@ -66,6 +69,10 @@ const store = {
     // 55 exists but is PRIVATE and foreign. H9 needs it to tell an existence refusal apart from an
     // ownership refusal instead of guessing from the status code alone.
     if (String(id) === '55') return { id: '55', ownerId: 'someone-else', clubId: null, name: 'Hidden', visibility: 'private', status: 'published', boardCount: 1 };
+    // 66 is the player's OWN set but in DRAFT: everything about it permits a play except the stored
+    // status, so the publication guard is the ONLY thing refusing it. H10 needs this row because the
+    // closed set must cover the status axis of the attempt door, not only its ownership axis.
+    if (String(id) === '66') return { id: '66', ownerId: PLAYER, clubId: null, name: 'Mine draft', visibility: 'private', status: 'draft', boardCount: 1 };
     return null;
   },
   async readMembership() { return { status: null, clubId: null }; },
@@ -73,7 +80,7 @@ const store = {
   async readSuperAdmin() { return { isSuperAdmin: false, unknown: false }; },
   async getBoard({ tournamentId, boardNumber }) {
     if (String(boardNumber) !== '1') return null;
-    return String(tournamentId) === '77' || String(tournamentId) === '9'
+    return String(tournamentId) === '77' || String(tournamentId) === '9' || String(tournamentId) === '66'
       ? { id: `b-${tournamentId}`, tournamentId: String(tournamentId), boardNumber: '1', dealer: 'North', vulnerability: 'None', handsJson: '{}' }
       : null;
   },
@@ -230,6 +237,8 @@ async function main() {
   // asserted as a requirement is the narrower club property: neither answer may speak club
   // vocabulary, because a provenance-aware refusal must come from the contract ask, not by accident.
   const hidden = note('H9a', await post('/tournaments/55/attempts', { board_number: '1', original_seat: 'North', recorded_hand_id: '910' }));
+  // The status axis of the same door: the caller owns the row, the board exists, only `status` says draft.
+  const draftAttempt = note('H9c', await post('/tournaments/66/attempts', { board_number: '1', original_seat: 'North', recorded_hand_id: '912' }));
   const rowsBefore9 = store.attempts.length;
   check('H9. RESIDUAL (measured, Agent B surface): the attempts relay distinguishes an absent tournament (404 tournament_not_found) from a private foreign one (403 owner_only), so it is an existence oracle over tournaments today — while neither answer, nor the absent-club-id answer, ever names a club', () => {
     assert.strictEqual(hidden.status, 403, `private foreign set: ${JSON.stringify(hidden)}`);
@@ -252,7 +261,7 @@ async function main() {
     '400:bad_request', '400:client_identity_refused', '400:invalid_board_number',
     '400:invalid_original_seat', '400:invalid_recorded_hand_id', '400:unknown_operation',
     '401:authentication_required', '403:owner_only', '403:not_tournament_owner',
-    '404:tournament_not_found', '404:board_not_found'
+    '403:tournament_not_published', '404:tournament_not_found', '404:board_not_found'
   ];
   check('H10. closed set: every answer these probes produced is a published refusal pair (or the one accepted write) — a new name means a new oracle and reddens this arm', () => {
     const seen = [...new Set(doorAnswers.map((d) => d.key))].sort();
@@ -261,6 +270,17 @@ async function main() {
     assert.ok(!seen.some((k) => /club|collection/i.test(k)), `a club-shaped refusal name appeared: ${seen.join(', ')}`);
     // The set must not be vacuous either: if no probe produced a refusal, this arm measured nothing.
     assert.ok(seen.length >= 4, `only ${seen.length} distinct door answers were observed: ${seen.join(', ')}`);
+    /* COVERAGE (blind spot closed 2026-12-03, h9-final-ns): the closed set only means something if
+     * the probes actually reached BOTH refusal axes of the attempt door. Before this line the rig had
+     * no draft row, so the publication guard's refusal name was never produced by any probe and a
+     * RENAMED guard — a new oracle-shaped name on the attempt door — passed this arm unnoticed while
+     * the ownership rename was caught. Both names must now be observed, and the draft refusal must
+     * still be the published pair, not a new name and not a write. */
+    assert.ok(seen.includes('403:owner_only'), 'the ownership axis of the attempt door was never exercised');
+    assert.ok(seen.includes('403:tournament_not_published'), 'the status axis of the attempt door was never exercised (draft probe did not reach the guard)');
+    assert.strictEqual(draftAttempt.status, 403, `draft attempt answer: ${JSON.stringify(draftAttempt)}`);
+    assert.strictEqual(draftAttempt.body.error, 'tournament_not_published', JSON.stringify(draftAttempt.body));
+    assert.strictEqual(store.attempts.length, 1, 'the draft refusal must write nothing — a second row means the guard is gone, not renamed');
   });
 
   server.close();
