@@ -30,6 +30,13 @@
 // verify-personal-isolation-plants.mjs, which mutates the shipped source, re-runs THIS gate as a child,
 // names the arms that must go red, and puts the bytes back.
 //
+// §6.2 (docs/PERSONAL-PBN-STORAGE-SCHEMA.md, the DATETIME wire format) is CLOSED at a single
+// boundary: personal/personalTimestamp.js `toPersonalVendorUtc` serializes every personal-family
+// vendor write to `YYYY-MM-DD HH:MM:SS` UTC — no T, no fractional, no Z, the column documented
+// UTC — and ambiguous or invalid input is refused (invalid_played_at / invalid_imported_at), never
+// coerced. Arms 6t1–6t8 measure the wire claim; plant P11 restores an old toISOString() site and
+// must redden 6r/6t2/6t4/6t7.
+//
 //   node verify-personal-library-gateway.mjs
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -384,7 +391,7 @@ let playRowSeen = null;
     play.status === 201 && REGISTRY.personal_board_plays.rows.length === 1
       && playRowSeen?.owner_user_id === '101' && playRowSeen?.collection_id === COLL
       && playRowSeen.recorded_hand_id === null && playRowSeen.outcome_json === null
-      && playRowSeen.played_at === '2026-12-01T10:00:00.000Z'
+      && playRowSeen.played_at === '2026-12-01 10:00:00' // §6.2 boundary: the T/Z input arrives converted, not verbatim
       && !('hands_json' in playRowSeen), JSON.stringify(playRowSeen).slice(0, 240));
   // DEFENCE IN DEPTH one layer BELOW the route: `addPlay` must ignore a provenance argument even when
   // no HTTP allow-list stands in front of it, so a future caller inside the relay cannot re-open M12.
@@ -605,7 +612,7 @@ let playRowSeen = null;
   {
     const filler = [];
     for (let i = 0; i < 200; i += 1) {
-      filler.push({ id: `plc_f${i}`, owner_user_id: '101', name: `Fill ${i}`, visibility: 'private', contract_version: 1, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' });
+      filler.push({ id: `plc_f${i}`, owner_user_id: '101', name: `Fill ${i}`, visibility: 'private', contract_version: 1, created_at: '2026-01-01 00:00:00', updated_at: '2026-01-01 00:00:00' });
     }
     REGISTRY.personal_collections.rows.push(...filler);
     const overQuota = await call('POST', '/personal/collections', { body: { id: 'plc_over', name: 'One too many' } });
@@ -615,7 +622,7 @@ let playRowSeen = null;
 
     const boardFiller = [];
     for (let i = 0; i < 512; i += 1) {
-      boardFiller.push({ id: `plb_f${i}`, owner_user_id: '101', collection_id: COLL, board_number: String(1000 + i), dealer: 'North', vulnerability: 'None', hands_json: '{}', deal_fingerprint: 'ab12cd34ab12cd34', imported_at: '2026-01-01T00:00:00Z' });
+      boardFiller.push({ id: `plb_f${i}`, owner_user_id: '101', collection_id: COLL, board_number: String(1000 + i), dealer: 'North', vulnerability: 'None', hands_json: '{}', deal_fingerprint: 'ab12cd34ab12cd34', imported_at: '2026-01-01 00:00:00' });
     }
     REGISTRY.personal_boards.rows.push(...boardFiller);
     const overBoards = await call('POST', `/personal/collections/${COLL}/boards`, { body: { boards: [personalBoard('plb_over', '999', 12)] } });
@@ -663,11 +670,88 @@ let playRowSeen = null;
   const beforeDefault = new Date();
   const defaultPlay = await call('POST', '/personal/boards/plb_s1/plays', { body: { id: 'plh_default' } });
   const defaultRow = REGISTRY.personal_board_plays.rows.find((r) => r.id === 'plh_default');
-  check('6r with no played_at in the body the ledger row still gets a SERVER-side UTC instant (the recordPlay default path survived M12 unchanged), alongside storage-derived NULL provenance',
-    defaultPlay.status === 201 && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(String(defaultRow?.played_at))
-      && Math.abs(Date.parse(defaultRow.played_at) - beforeDefault.getTime()) < 120000
+  check('6r with no played_at in the body the ledger row still gets a SERVER-side UTC instant IN THE §6.2 WIRE FORM (no T, no Z, no fractional; parsed here as the documented UTC) — the recordPlay default path survived M12 unchanged, alongside storage-derived NULL provenance',
+    defaultPlay.status === 201 && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(String(defaultRow?.played_at))
+      && Math.abs(Date.parse(String(defaultRow.played_at).replace(' ', 'T') + 'Z') - beforeDefault.getTime()) < 120000
       && defaultRow.recorded_hand_id === null && defaultRow.outcome_json === null, JSON.stringify(defaultRow).slice(0, 200));
 
+  // ══ §6.2 CLOSURE — the single UTC serialization boundary (toPersonalVendorUtc) ══
+  // Every instant the personal family writes to the vendor is `YYYY-MM-DD HH:MM:SS`, UTC: no `T`,
+  // no fractional seconds, no `Z` (docs/PERSONAL-PBN-STORAGE-SCHEMA.md §6.2, closed relay-side).
+  // Plant P11 (verify-personal-isolation-plants.mjs) restores an old toISOString() default at
+  // personalNcbStore.addPlay and MUST redden 6r/6t2/6t4/6t7 — these arms grade a wire claim, and an
+  // arm that cannot fail is not evidence.
+  const WIRE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+  const TS_COLUMNS = ['created_at', 'updated_at', 'imported_at', 'played_at'];
+  const tColl = await call('POST', '/personal/collections', { body: { id: 'plc_wire', name: 'Wire subject' } });
+  const tCollRow = REGISTRY.personal_collections.rows.find((r) => r.id === 'plc_wire');
+  check('6t1 a created collection persists AND returns its timestamps only in the wire form (regex asserted on the stored row; no T, no Z, no fractional; response bytes equal the vendor row — the store returns what it stored)',
+    tColl.status === 201 && WIRE.test(String(tCollRow?.created_at)) && WIRE.test(String(tCollRow?.updated_at))
+      && tColl.body.data?.created_at === tCollRow?.created_at && tColl.body.data?.updated_at === tCollRow?.updated_at
+      && !/[TZ]|\.\d/.test(String(tCollRow?.created_at) + String(tCollRow?.updated_at)),
+    JSON.stringify({ c: tCollRow?.created_at, u: tCollRow?.updated_at }).slice(0, 200));
+
+  const tPlay = await call('POST', '/personal/boards/plb_s1/plays', { body: { id: 'plh_wire_1', played_at: '2026-12-01T23:59:59.123+02:00' } });
+  const tPlayRow = REGISTRY.personal_board_plays.rows.find((r) => r.id === 'plh_wire_1');
+  check('6t2 a caller-supplied ISO instant with zone and fractional is SERIALIZED at the boundary, not passed through: 2026-12-01T23:59:59.123+02:00 lands exactly as 2026-12-01 21:59:59 and the response carries the stored bytes',
+    tPlay.status === 201 && tPlayRow?.played_at === '2026-12-01 21:59:59' && WIRE.test(String(tPlayRow?.played_at))
+      && tPlay.body.data?.played_at === tPlayRow?.played_at, JSON.stringify(tPlayRow).slice(0, 200));
+
+  const tReplay = await call('POST', '/personal/boards/plb_s1/plays', { body: { id: 'plh_wire_2', played_at: '2026-12-02 07:30:00' } });
+  const tReplayRow = REGISTRY.personal_board_plays.rows.find((r) => r.id === 'plh_wire_2');
+  const tPlayList = await call('GET', '/personal/plays?board_id=plb_s1');
+  check('6t3 the boundary is IDEMPOTENT on its own output: a value already in the wire form (a stored row re-submitted, the read-path spelling) is accepted unchanged, and the plays read-back lists it byte-for-byte',
+    tReplay.status === 201 && tReplayRow?.played_at === '2026-12-02 07:30:00'
+      && (tPlayList.body.data ?? []).some((r) => r.id === 'plh_wire_2' && r.played_at === '2026-12-02 07:30:00')
+      && (tPlayList.body.data ?? []).every((r) => WIRE.test(String(r.played_at))),
+    JSON.stringify({ stored: tReplayRow?.played_at, readBack: (tPlayList.body.data ?? []).map((r) => r.played_at) }).slice(0, 220));
+
+  const badInstants = [
+    ['impossible-date', '2026-13-45T00:00:00Z'], ['naive-T-no-zone', '2026-12-01T10:00:00'], ['not-an-instant', 'yesterday'],
+    ['out-of-range-clock', '2026-12-01 25:61:61'], ['epoch-ms-string', '1764579600000'], ['impossible-month-space', '2026-13-01 00:00:00']
+  ];
+  const refusalsT = [];
+  for (const [label, value] of badInstants) {
+    const r = await call('POST', '/personal/boards/plb_s1/plays', { body: { id: 'plh_bad_' + label, played_at: value } });
+    refusalsT.push({ label, status: r.status, error: r.body?.error ?? '', minted: REGISTRY.personal_board_plays.rows.some((row) => row.id === 'plh_bad_' + label) });
+  }
+  check('6t4 invalid or ambiguous played_at spellings (impossible date, zone-less T, non-instant, out-of-range clock, epoch-ms string) are REFUSED with the named 400 invalid_played_at and mint NO row — refused, never coerced, never silently defaulted',
+    refusalsT.length === badInstants.length && refusalsT.every((row) => row.status === 400 && row.error === 'invalid_played_at' && !row.minted),
+    JSON.stringify(refusalsT).slice(0, 240));
+
+  const tNoStamp = personalBoard('plb_wirstamp', '77', 23); delete tNoStamp.imported_at;
+  const tBoardImport = await call('POST', '/personal/collections/plc_wire/boards', { body: { boards: [tNoStamp, personalBoard('plb_wirstamp2', '78', 24)] } });
+  check('6t5 imported_at takes the same boundary on BOTH paths: the relay default (no imported_at in the payload) stamps the wire form, and the caller ISO value from the shared fixture (2026-12-01T09:00:00.000Z) arrives converted to 2026-12-01 09:00:00',
+    tBoardImport.status === 201
+      && WIRE.test(String(REGISTRY.personal_boards.rows.find((r) => r.id === 'plb_wirstamp')?.imported_at))
+      && REGISTRY.personal_boards.rows.find((r) => r.id === 'plb_wirstamp2')?.imported_at === '2026-12-01 09:00:00',
+    JSON.stringify({ def: REGISTRY.personal_boards.rows.find((r) => r.id === 'plb_wirstamp')?.imported_at, conv: REGISTRY.personal_boards.rows.find((r) => r.id === 'plb_wirstamp2')?.imported_at }).slice(0, 200));
+
+  const badImport = await call('POST', '/personal/collections/plc_wire/boards', { body: { boards: [personalBoard('plb_wirstamp4', '80', 26), personalBoard('plb_wirstamp5', '81', 27, { imported_at: '2026-02-30T00:00:00Z' })] } });
+  check('6t6 an invalid imported_at (Feb 30) is refused 400 invalid_imported_at BEFORE any write — batch atomicity holds: the invalid board AND the valid board of the same batch both mint nothing',
+    badImport.status === 400 && badImport.body.error === 'invalid_imported_at'
+      && !REGISTRY.personal_boards.rows.some((r) => r.id === 'plb_wirstamp5' || r.id === 'plb_wirstamp4'),
+    JSON.stringify(badImport.body).slice(0, 200));
+
+  const sweepOffenders = [];
+  for (const table of ['personal_collections', 'personal_boards', 'personal_board_plays']) {
+    for (const row of REGISTRY[table].rows) {
+      for (const col of TS_COLUMNS) {
+        if (row[col] === undefined || row[col] === null || row[col] === '') continue;
+        if (!WIRE.test(String(row[col]))) sweepOffenders.push(table + '.' + String(row.id) + '.' + col + '=' + String(row[col]).slice(0, 30));
+      }
+    }
+  }
+  check('6t7 SWEEP: every timestamp column of EVERY personal row in the vendor at this point (relay writes and harness fixtures alike) matches the exact regex ^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$ — no T, no Z, no fractional anywhere in the family',
+    sweepOffenders.length === 0, JSON.stringify(sweepOffenders).slice(0, 240));
+
+  check('6t8 parse-by-both-spelling contract: the wire value read back as an explicit-UTC instant (space to T plus Z, the documented convention) denotes EXACTLY the instant the caller named under its own zone spelling — and second-precision truncation (.123) is the documented, deliberate loss at a DATETIME column',
+    Date.parse(String(tPlayRow?.played_at).replace(' ', 'T') + 'Z') === Date.UTC(2026, 11, 1, 21, 59, 59),
+    JSON.stringify({ wire: tPlayRow?.played_at }).slice(0, 160));
+
+  REGISTRY.personal_collections.rows = REGISTRY.personal_collections.rows.filter((r) => r.id !== 'plc_wire');
+  REGISTRY.personal_boards.rows = REGISTRY.personal_boards.rows.filter((r) => r.collection_id !== 'plc_wire');
+  REGISTRY.personal_board_plays.rows = REGISTRY.personal_board_plays.rows.filter((r) => !String(r.id).startsWith('plh_wire'));
   // clear the stuck rows the ignored deletes left, scoped to THIS collection only
   REGISTRY.personal_collections.rows = REGISTRY.personal_collections.rows.filter((r) => r.id !== 'plc_second');
   REGISTRY.personal_boards.rows = REGISTRY.personal_boards.rows.filter((r) => r.collection_id !== 'plc_second');

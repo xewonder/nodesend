@@ -35,6 +35,7 @@
 const { Router } = require('express');
 const { validateBoardSubmission, MAX_BOARDS_PER_COLLECTION } = require('../tournaments/tournamentBoardValidator.js');
 const { PERSONAL_GATEWAY_REFUSAL } = require('../ncb/personalTables.js');
+const { toPersonalVendorUtc } = require('./personalTimestamp.js');
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const NAME_MAX = 120;
@@ -278,6 +279,12 @@ function createPersonalRouter({ store = null, authenticate }) {
       if (!/^[A-Fa-f0-9]{8,32}$/.test(eqOr(board.deal_fingerprint))) {
         return res.status(400).json({ error: 'bad_request', detail: 'every board needs the canonical deal fingerprint' });
       }
+      // §6.2 boundary, route half: an imported_at that is not an unambiguous UTC instant is refused
+      // by name before dispatch — refused, not truncated, not guessed (the store refuses again below
+      // the route, the same belt-and-braces shape as the D7 width bound).
+      if (eqOr(board.imported_at) !== '' && toPersonalVendorUtc(board.imported_at) === null) {
+        return res.status(400).json({ error: 'invalid_imported_at', detail: `board ${eqOr(board.id)} carries an unparseable imported_at; expected "YYYY-MM-DD HH:MM:SS" (documented UTC) or ISO-8601 with explicit zone` });
+      }
       // D7: the same field the store writes (`personalNcbStore.js` `[BC.sourceFilename]`), bounded to
       // the declared column before it is stored. Refused, not truncated — a silently shortened filename
       // is a search field that no longer names the file the owner uploaded.
@@ -293,6 +300,7 @@ function createPersonalRouter({ store = null, authenticate }) {
     if (made?.error === 'personal_storage_unavailable') return unavailable(res, made.error);
     if (made?.error === 'duplicate_board_number') return res.status(409).json({ error: made.error, detail: made.detail });
     if (made?.error === 'quota_exceeded') return res.status(409).json({ error: made.error, detail: made.detail });
+    if (made?.error === 'invalid_imported_at') return res.status(400).json({ error: made.error, detail: made.detail });
     if (made?.error === 'personal_import_failed') {
       return res.status(made.partial ? 500 : 502).json({
         error: made.error, detail: made.detail, rolledBack: made.rolledBack,
@@ -328,19 +336,20 @@ function createPersonalRouter({ store = null, authenticate }) {
     // hand linkage and the outcome under the same rule (they are derived in personalNcbStore.addPlay,
     // or persisted NULL).
     //
-    // `id` and `played_at` keep the handling they always had, deliberately: §6.2
-    // (docs/PERSONAL-PBN-STORAGE-SCHEMA.md:235-242) is an OPEN, UNMEASURED item about the spelling the
-    // RELAY emits (`new Date().toISOString()` — `T`, milliseconds, `Z`) against a vendor `DATETIME`
-    // column. Its first remedy, one throwaway insert on a test instance, is a live NCB operation this
-    // cycle forbids; its second, emitting `YYYY-MM-DD HH:MM:SS` at personalNcbStore.js:107,125,239,282
-    // and at the default below, is a WIRE-FORMAT change to a column the frontend parses with
-    // `new Date(...)` on both the device-local and the server-backed read path — it needs the Greta-side
-    // parse/format decision in the same step, so it belongs to a cross-repo ticket, not to M12. Naming
-    // the item here rather than silently changing it: an unmeasured format guess is how the zero-date
-    // trap §6.2 cites got made in the first place.
+    // `id` and `played_at` keep their handling, with §6.2 now CLOSED at a single wire boundary:
+    // every instant this family writes to the vendor — the default below and every store site
+    // (personalNcbStore.js createCollection / renameCollection / addBoards / addPlay) — serializes
+    // through ONE helper, personal/personalTimestamp.js `toPersonalVendorUtc`, to
+    // `YYYY-MM-DD HH:MM:SS` UTC: no `T`, no fractional seconds, no `Z`, the column documented UTC
+    // (the wire-format remedy §6.2 named, taken relay-side, no schema impact, no live probe). A
+    // caller value that is not an unambiguous instant is refused 400 `invalid_played_at`, never
+    // coerced, and the read-side consequence — a naive `new Date(spaceForm)` reads LOCAL, so the
+    // frontend must apply the documented UTC convention on both the device-local and the
+    // server-backed parse paths — travels with the Greta-side parse decision of the same
+    // cross-repo step; PERSONAL-PBN-SCHEMA-DELTA.md records it for the schema lane.
     const made = await store.addPlay(ownerId, {
       id: eqOr(body.id), board_id: boardId,
-      played_at: eqOr(body.played_at) || new Date().toISOString()
+      played_at: eqOr(body.played_at) || toPersonalVendorUtc(new Date())
     });
     if (made?.error === 'personal_storage_unavailable') return unavailable(res, made.detail);
     if (made?.error) return res.status(400).json({ error: made.error, detail: made.detail });
