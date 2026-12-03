@@ -545,15 +545,15 @@ console.log('\n── ORPHAN: are the other twelve credential rows required? ─
    * What is asserted now — three parts, each one separately falseable, and each demonstrated false by a
    * planted removal (matrix in reports/h9-int-ns/ORPHAN-4.md):
    *
-   *   (a) MEMBERSHIP, as data. Every protected table the gateway DECLARES — its five protected groups —
-   *       plus a FLOOR declared outside the assembly (the credential table this whole gate is about, and
-   *       the personal family read from ncb/personalTables.js, the module the relay and /personal share)
-   *       must be a MEMBER of NEVER_THROUGH_THE_GATEWAY, tested through the shipped predicate
-   *       isBlockedName(NEVER_THROUGH_THE_GATEWAY, t); the assembly must also be a SUPERSET of the union
-   *       of those groups. Set semantics, so array position never matters, a future protected group is
-   *       covered automatically, and the failure names the specific missing table and the group that
-   *       lost it instead of failing opaquely. The floor is what keeps this non-tautological: dropping a
-   *       spread removes the name from the assembly while the floor still demands it.
+   *   (a) MEMBERSHIP, as data. Every protected table — the gateway's five declared groups PLUS a floor
+   *       stated here as a set (the inventory this cycle made protected, including the credential table
+   *       and the personal family) — must be a MEMBER of NEVER_THROUGH_THE_GATEWAY, tested through the
+   *       shipped predicate isBlockedName(NEVER_THROUGH_THE_GATEWAY, t); the assembly must also be a
+   *       SUPERSET of the union of those groups. Set semantics, so array position never matters, a future
+   *       protected group is covered automatically, and the failure names the specific missing table and
+   *       the group that lost it instead of failing opaquely. The floor is what keeps this non-tautological:
+   *       without it the required set IS the assembly and "every required table is blocked" degenerates to
+   *       "every blocked table is blocked".
    *   (b) EXECUTED REFUSAL — the load-bearing part. The real relay is booted with an allowlist that
    *       NAMES every protected table (the worst-case deployment: configuration already got it wrong, so
    *       only the block set stands between the browser and the row) and each protected name is probed on
@@ -632,8 +632,35 @@ console.log('\n── ORPHAN: are the other twelve credential rows required? ─
       ]);
       const blocked = gwMod.NEVER_THROUGH_THE_GATEWAY;
 
-      // (a) the required set: every declared group, plus the floor named OUTSIDE the gateway.
-      const REQUIRED = [...new Set([CRED, ...personalNames, ...Object.values(groupNames).flat()])];
+      /* (a) the required set — a MINIMUM floor plus the gateway's dynamic groups.
+       *
+       * PROTECTED_NAMES_AT_ISSUE is the inventory this cycle made protected, stated as a SET: adding a
+       * name to a group, reordering the spreads, or introducing a sixth family all keep passing, because
+       * nothing here compares the assembly against a fixed spelling or a fixed length. What it does
+       * refuse is a protected name going MISSING — and it has to be stated here rather than read from the
+       * gateway, because the gateway is the thing under test. Without a floor the required set equals the
+       * assembly, "is every required table blocked" degenerates to "is every blocked table blocked", and
+       * the arm cannot be false; plant F in reports/h9-int-ns/ORPHAN-4.md demonstrated exactly that hole
+       * before this list was widened to the full inventory (renaming a name inside a group declaration
+       * moved it out of the required set and the arm stayed green). A legitimate rename of a protected
+       * table therefore reddens this arm and that is the intended cost: a protected table that changes
+       * name is precisely when a human must look at the block set. Same convention, same reasoning, as
+       * verify-ncb-gateway.mjs's TOURNAMENT_NAMES_AT_ISSUE / PERSONAL_NAMES_AT_ISSUE.
+       */
+      const PROTECTED_NAMES_AT_ISSUE = [
+        // club authority (AUTHORITY_TABLES)
+        'system_admins', 'clubs', 'club_memberships', 'club_board_collections', 'club_collection_boards',
+        // tournaments (TOURNAMENT_TABLES)
+        'tournaments', 'tournament_boards', 'tournament_attempts',
+        // personal PBN library (ncb/personalTables.js)
+        'personal_collections', 'personal_boards', 'personal_board_plays',
+        // server-only ledgers and the player credential store (SERVER_ONLY_TABLES)
+        'ai_quota_usage', 'ai_quota_config', 'ai_quota_user_override', 'ai_quota_reservation',
+        'ai_provider_credentials_1770000000', 'invitation_reservations',
+        // the System AI credential table this whole gate exists to protect (CREDENTIAL_TABLES)
+        CRED
+      ];
+      const REQUIRED = [...new Set([...PROTECTED_NAMES_AT_ISSUE, ...personalNames, ...Object.values(groupNames).flat()])];
       const notBlocked = REQUIRED.filter((t) => !gwMod.isBlockedName(blocked, t));
       // Which group lost it — the diagnostic the old literal never gave.
       const droppedGroups = Object.entries(groupNames)
