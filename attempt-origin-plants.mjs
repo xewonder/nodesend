@@ -86,7 +86,7 @@ const PLANTS = [
     repl: "    if (false) return provenanceUnavailable();"
   },
   {
-    id: 'PL6', file: STORE, arm: 'U6b', expect: 1,
+    id: 'PL6', file: STORE, arm: 'U6c', expect: 1,
     why: 'delete the state/hand-id contradiction test on the located start row',
     needle: "    if (stateContradiction) {",
     repl: "    if (false) {"
@@ -104,7 +104,7 @@ const PLANTS = [
     repl: "        tags: board.tags ?? null,\n        original_seat: value.originalSeat,\n        visibility: context.row.visibility,\n        club_id: context.row.clubId === '' ? null : context.row.clubId,\n        // THE MODE, AS DATA."
   },
   {
-    id: 'PL9', file: STORE, arm: 'U8b', expect: 1,
+    id: 'PL9', file: STORE, arm: 'U8e', expect: 1,
     why: 'allow a second recording to overwrite an already-filed attempt row',
     needle: "    if (alreadyFiled && eq(start[C.attempts.recordedHandId]) !== handId) {",
     repl: "    if (false) {"
@@ -131,6 +131,13 @@ const PLANTS = [
 
 // PL8 needs a real mutation, not a no-op: the preview route is made to call the write it is forbidden to
 // reach. Applied as an extra insertion so the needle above stays a single unambiguous anchor.
+
+/* TWO RE-POINTINGS, MADE AFTER THE FIRST RUN AND RECORDED SO THEY CANNOT BE INVISIBLE.
+ * PL6 and PL9 first named U6b and U8b. Both runs came back INCONCLUSIVE with a DIFFERENT arm red
+ * (`FAILs were U6c`, `FAILs were U8e`) — the guards were load-bearing, but the arms that appeared to
+ * cover them were being satisfied by other checks. The fix was the new arms in the gate, and then these
+ * two names. A harness that quietly keeps expecting an arm it has proven nothing about is the shape of a
+ * suite that reports coverage it does not have. */
 const PL8_INSERT = {
   anchor: "      const checked = validateBoardSubmission([board], { maxBoards: bounds.maxBoards });\n      if (!checked.ok) return { error: checked.reason, detail: checked.detail };\n      return {\n        tournament_id: context.tournamentId,\n        board_number: board.board_number,\n        dealer: board.dealer,\n        vulnerability: board.vulnerability,\n        hands: board.hands,",
   insert: "      await store.startAttempt({ tournamentId: context.tournamentId, boardNumber, originalSeat: value.originalSeat, userId: context.userId, board });\n"
