@@ -40,6 +40,48 @@
    is read back — that mismatch is how a successful import turns into `import_incomplete`. The deck rules
    themselves stay shared; see tournaments/tournamentBoardValidator.js. */
 const { validateBoardRecord } = require('./tournamentBoardValidator.js');
+const { createHash } = require('node:crypto');
+const { PROVENANCE, hasProvenanceColumns } = require('./tournamentSchema.js');
+
+/**
+ * THE DEAL FINGERPRINT — the one board-identity byte this relay can write that the caller did not author.
+ *
+ * It is a digest of the board row AS STORED: the board number, the dealer, the vulnerability and the four
+ * hands, in a canonical serialization whose key order is fixed here rather than inherited from the JSON
+ * that happens to be in the column. Two reasons it is worth a column:
+ *
+ *   · it ties the attempt to a server-held deal, so "the attempt was filed against board 3" becomes a
+ *     statement about bytes the relay read from `tournament_boards`, not about a label the client repeated;
+ *   · it makes a changed board observable. If a set is re-imported while a player holds an open authorized
+ *     start, the fingerprint the server wrote at start no longer matches the stored board, and the bind
+ *     refuses instead of filing a play of one deal under the identity of another.
+ *
+ * It is NOT a content hash of the recorded hand, and it proves nothing about what the player did. Absent
+ * a board row it is the empty string, and the start refuses rather than writing an attempt whose deal
+ * identity is unknown.
+ */
+function canonicalDealValue(value) {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) return value.map(canonicalDealValue);
+  if (typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = canonicalDealValue(value[key]);
+    return out;
+  }
+  if (typeof value === 'string') return value.trim();
+  return value;
+}
+
+function boardDealFingerprint(board) {
+  if (!board) return '';
+  const canonical = canonicalDealValue({
+    board_number: String(board.board_number ?? '').trim(),
+    dealer: String(board.dealer ?? '').trim(),
+    vulnerability: String(board.vulnerability ?? '').trim(),
+    hands: board.hands ?? {}
+  });
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex').slice(0, 64);
+}
 
 const READ = (table, query) => ({ group: 'data', path: `read/${table}${query ? `?${query}` : ''}`, method: 'GET' });
 const CREATE = (table, body) => ({ group: 'data', path: `create/${table}`, method: 'POST', body });
@@ -314,8 +356,18 @@ function describeUpstream(summary) {
  * @param {object} options.client     a configured ncbAccountClient (the dedicated service account)
  * @param {object} options.schema     a validated readTournamentSchemaConfig().schema
  * @param {object} options.clubBridge `{ getMembership, clubStatus, isSystemAdmin }` from the club store
+ * @param {object} [options.handBridge] OPTIONAL, and deliberately the only injectable here that a
+ *   deployment may leave out: `{ resolveHand({ handId, userId }) }`, a NARROW READ-ONLY bridge to the
+ *   recorded-hand table, answering `null` (no hand this session can show), a shaped
+ *   `{ id, user_id, board_ref }`, or `{ unavailable: true }`. It exists so the relay can check the
+ *   OWNERSHIP and SCOPE CONSISTENCY of the recording an attempt points at. It is never consulted for
+ *   origin — origin is the start row, which the server wrote before any submission existed — so a
+ *   deployment without a bridge still has server-authoritative provenance; it simply records `provenance
+ *   _hand: 'unverified'` instead of claiming a check it did not run. The table name lives in whoever
+ *   builds this bridge, never in `tournaments/`, which is what keeps the frozen three-role tournament
+ *   schema and the one-membership-rule argument intact.
  */
-function createTournamentNcbStore({ client, schema, clubBridge }) {
+function createTournamentNcbStore({ client, schema, clubBridge, handBridge = null }) {
   if (!client?.configured || !schema) {
     throw new TypeError('createTournamentNcbStore needs a configured client and a validated schema');
   }
@@ -327,10 +379,20 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
     // which is the one thing this file exists to make impossible.
     throw new TypeError('createTournamentNcbStore needs the club store as its membership bridge');
   }
+  if (handBridge !== null && handBridge !== undefined
+    && typeof handBridge?.resolveHand !== 'function') {
+    // A half-wired bridge is worse than none: none records 'unverified', a broken one would record
+    // 'verified' for a check that never ran.
+    throw new TypeError('handBridge needs a resolveHand({ handId, userId }) function');
+  }
   const T = schema.tables;
   const C = schema.columns;
   const AXIS_V = schema.visibility;
   const AXIS_S = schema.status;
+  // Whether THIS deployment can hold server-written provenance at all. One flag, read by the two attempt
+  // lifecycle methods; every other method ignores it, so a deployment awaiting the migration keeps its
+  // import, board and preview routes and loses only the ability to file a result-bearing attempt.
+  const PROVENANCE_ON = hasProvenanceColumns(schema);
   const failures = [];
   // Tournaments whose board set THIS process has read back and matched. Publishing anything else is
   // refused until it is verified here, so a half-written set cannot be flipped visible.
@@ -808,7 +870,8 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
   /**
    * The participant and completion roster, DERIVED ENTIRELY FROM THE ATTEMPT ROWS of this tournament.
    *
-   * There is deliberately NO new table and NO new column behind this: who played, which boards and how
+   * There is deliberately NO new table behind this, and the roster itself reads no column the contract did
+   * not already require: who played, which boards and how
    * many times are already facts of `tournament_attempts` (`player_user_id`, `board_number`), and this
    * method only groups them. The completion percentage is computed against the HEADER's board_count —
    * the number the admin imported — not against whatever a partial read happened to return, so a
@@ -828,7 +891,25 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
     if (read.error) return { error: read.error, detail: read.detail };
     const byPlayer = new Map();
     let unattributed = 0;
-    for (const row of read.rows) {
+    /* AN OPEN START IS NOT AN ATTEMPT. Under the authorized-start lifecycle a row exists from the moment
+     * the SERVER authorized a play, before any recording is named, so a started-but-unfiled board must not
+     * enter the roster, the attempt count or the completion percentage — otherwise merely opening boards
+     * would read as completed play. The test is the stored `recorded_hand_id`, a column this contract has
+     * always required, so a deployment that has not migrated yet — where no row can be open, because no
+     * row can be started — groups exactly the rows it grouped before. */
+    const filed = read.rows.filter((row) => eq(row[C.attempts.recordedHandId]) !== '');
+    /* UNKNOWN PROVENANCE FAILS CLOSED, AND SAYS SO. Where the deployment records provenance, a filed row
+     * the server did not start — a hand-authored row, a pre-migration import, anything whose source column
+     * says it is not a `server_start` — is NOT counted as an attempt. Standings are completion-based over
+     * attempt rows, so counting a row this relay cannot attribute would be the same guess the retired
+     * "absent means tournament" default was. It is excluded AND counted, because a roster that quietly
+     * dropped a person would be an invented one. With the columns undeclared no row can be open or
+     * unattributed, so what this groups is exactly what it grouped before. */
+    const verifiable = PROVENANCE_ON
+      ? filed.filter((row) => eq(row[C.attempts.provenanceSource]) === 'server_start')
+      : filed;
+    const unverifiedRows = filed.length - verifiable.length;
+    for (const row of verifiable) {
       const player = eq(row[C.attempts.userId]);
       if (player === '') { unattributed += 1; continue; }
       const boardNumber = eq(row[C.attempts.boardNumber]);
@@ -837,7 +918,7 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
       if (boardNumber !== '') entry.boards.add(boardNumber);
       byPlayer.set(player, entry);
     }
-    const total = read.rows.length;
+    const total = verifiable.length;
     const participants = [...byPlayer.values()]
       .map((entry) => {
         const boardsCompleted = entry.boards.size;
@@ -859,6 +940,10 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
       participants,
       total_players: participants.length,
       attempt_rows: total,
+      // Filed rows this relay cannot attribute to a server-authorized start. Reported rather than dropped
+      // in silence: an admin who sees `attempt_rows: 1, unverified_rows: 3` knows storage holds rows the
+      // migration did not authorize, which is a fact, while a roster that just ignored them is a lie.
+      unverified_rows: unverifiedRows,
       unattributed,
       truncated: total >= schema.rowLimit,
       // The roster answers completion, not outcome: scores live in the gameplay layer's recorded
@@ -1006,8 +1091,20 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
    * deployment's column preserved a spelling differently would be a 502 on a play that is genuinely
    * fine. It is still ANSWERED from the stored row rather than echoed, so the client is never told a
    * seat storage does not hold.
+   *
+   * `recordedHandId` is in the set only when the caller of the guard expects the row to hold a hand id.
+   * Under the lifecycle below an `authorized` row legitimately has none, so the start guard checks the
+   * three identity roles plus the three provenance roles, and the bind guard checks the hand id too.
+   *
+   * The three provenance roles join the set only when the deployment declared them: a guard that compared
+   * an undeclared column would report `undefined !== ''` divergence on every write, which is a 502 for a
+   * schema the store already refuses to write to.
    */
-  const ATTEMPT_PROVENANCE_FIELDS = Object.freeze(['tournamentId', 'boardNumber', 'recordedHandId', 'userId']);
+  function attemptProvenanceFields() {
+    const fields = ['tournamentId', 'boardNumber', 'recordedHandId', 'userId'];
+    if (PROVENANCE_ON) fields.push('provenanceSource', 'provenanceState', 'provenanceBoardFp');
+    return fields;
+  }
 
   /**
    * Compares the row storage handed back against what THIS authorized request was allowed to write, and
@@ -1016,132 +1113,430 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
    * response body would publish somebody else's identifiers to the caller who tripped the check.
    */
   function attemptProvenanceDivergence(row, expected) {
-    return ATTEMPT_PROVENANCE_FIELDS
+    const guardable = attemptProvenanceFields();
+    return Object.keys(expected ?? {})
+      .filter((field) => guardable.includes(field))
       .filter((field) => eq(row?.[C.attempts[field]]) !== eq(expected[field]))
       .map((field) => C.attempts[field]);
   }
 
   /** The answer this store gives about an attempt: always the STORED row, never the request. */
   function shapeAttempt(row, { replayed = false } = {}) {
-    return {
+    const out = {
       id: eq(row[C.attempts.id]),
       tournament_id: eq(row[C.attempts.tournamentId]),
       board_number: eq(row[C.attempts.boardNumber]),
       recorded_hand_id: eq(row[C.attempts.recordedHandId]),
       original_seat: eq(row[C.attempts.originalSeat]),
-      user_id: eq(row[C.attempts.userId]),
-      ...(replayed ? { replayed: true } : {})
+      user_id: eq(row[C.attempts.userId])
+    };
+    if (PROVENANCE_ON) {
+      // The server's own record, carried out as data so a client (and a gate) can see WHICH attempt this
+      // is rather than being asked to trust that a row with an id is an attempt. `recorded_hand_id` empty
+      // plus `state:'authorized'` is an open, unfilled start; that is a true state, not a failure.
+      out.provenance = {
+        source: eq(row[C.attempts.provenanceSource]),
+        state: eq(row[C.attempts.provenanceState]),
+        board_fingerprint: eq(row[C.attempts.provenanceBoardFp]),
+        hand: eq(row[C.attempts.provenanceHand]),
+        schema_version: PROVENANCE.schemaVersion
+      };
+    }
+    if (replayed) out.replayed = true;
+    return out;
+  }
+
+  /** The one refusal shape every "this deployment cannot hold provenance" answer takes. */
+  function provenanceUnavailable() {
+    return {
+      error: 'provenance_storage_unconfigured',
+      detail: `the deployment schema names none of the attempt provenance columns (${PROVENANCE.requiredAttemptRoles.join(', ')}), so an attempt here could not record the server-authorized origin it depends on; nothing was written. Add the columns and declare them in the schema config, or leave tournament play off.`
     };
   }
 
   /**
-   * Records that this account played this board, pointing at BridgeMind's recorded hand. The id of that
-   * recording is the only handle stored: no score, no result, no replay — the gameplay layer owns the
-   * content, this row owns the link, and UNIQUE(recorded_hand_id) is what stops one hand being filed
-   * as two players' attempts.
+   * The single attempt row for one (tournament, board, account) — the row the authorized start wrote.
+   * Read by ALL THREE scope roles in the query AND re-checked on each returned row, because a filter this
+   * vendor may ignore is exactly the failure this store has to survive: `getBoard`, `listAttempts` and the
+   * header reads all re-assert scope on the row for the same reason.
    *
-   * THE READ-BACK IS EVIDENCE, NOT A CONFIRMATION (closed 2026-12-02). Until now this method asked for a
-   * row by id and reported whatever came back as THIS attempt, so a vendor answer that matched a
-   * different row than the one written — a filter the deployment named loosely, a row whose player
-   * column landed empty, a replay that landed under another set — was reported to the player and to the
-   * standings as a verified write. Every other read in this file re-checks the row it got against the
-   * scope it asked for (`getBoard`, `listAttempts`, `listParticipants`); the write was the only place
-   * that trusted the query instead of the data, which is exactly how a club play can be filed as a
-   * tournament attempt and then be told back that it is a tournament attempt.
-   *
-   * So the four provenance roles are now re-asserted on the stored row against the values the ROUTE
-   * derived from the session and from the tournament header it read — never from the request body, which
-   * carries no provenance field by contract (`client_identity_refused`). A divergence answers
-   * `attempt_identity_unverified` (502) and is NOT reported as a recorded attempt.
-   *
-   * The row that diverged is left in place deliberately: this method cannot tell whether it is the
-   * caller's or somebody else's, and deleting a row it cannot identify would be a write this request has
-   * no authority to make — the same reasoning that makes `duplicate_import` delete nothing. Cleanup is
-   * therefore an operator action named in the detail, not a silent guess.
-   *
-   * WHAT THIS DOES NOT DO: it does not learn which LIBRARY a hand id came from. That needs a
-   * `recorded_hands` read this mount is forbidden to declare (tournaments/tournamentSchema.js,
-   * AGREED_TABLE_ROLES plus the "not one of the agreed three" refusals) or a server-written source
-   * column, which is DDL. See TOURNAMENT-ATTEMPT-PROVENANCE.md sections 3 and 4.
+   * More than one matching row is `{ conflict: true }`, not "take the first": two authorized rows for one
+   * player and one board means the unique the lifecycle depends on is missing, and binding to either one
+   * would file a result against an identity this read cannot establish.
    */
-  async function recordAttempt({ tournamentId, boardNumber, recordedHandId, originalSeat, userId }) {
+  async function findAttemptRow({ tournamentId, boardNumber, userId }) {
+    const found = await rowsOrRefusal(T.attempts,
+      `${C.attempts.tournamentId}=${encodeURIComponent(eq(tournamentId))}`
+      + `&${C.attempts.boardNumber}=${encodeURIComponent(eq(boardNumber))}`
+      + `&${C.attempts.userId}=${encodeURIComponent(eq(userId))}&limit=3`);
+    if (found.refusal) return { unavailable: true, reason: found.refusal, detail: found.detail };
+    const owned = (found.rows ?? []).filter((row) => eq(row[C.attempts.tournamentId]) === eq(tournamentId)
+      && eq(row[C.attempts.boardNumber]) === eq(boardNumber)
+      && eq(row[C.attempts.userId]) === eq(userId));
+    if (owned.length > 1) return { conflict: true };
+    return { row: owned[0] ?? null };
+  }
+
+  /**
+   * THE AUTHORIZED START. Called by the play route, which has already proved the session, read the header
+   * row from storage, required it to be `published`, fetched the board row and re-validated the stored
+   * deal. Nothing in the body names a player, a tournament or a deal, so this write is the server
+   * recording what the server itself decided.
+   *
+   * It is durable and it is an upsert-without-an-upsert (this vendor offers no conditional write): an
+   * open start is returned as-is so a client that reloads a board keeps one attempt row, and a second
+   * start after a bind is refused by name rather than silently re-opening a filed attempt.
+   *
+   * `provenance_board_fp` comes from the board row the route read, never from the caller, which is what
+   * makes a later re-import observable as `board_deal_changed` instead of a silent re-pointing.
+   */
+  async function startAttempt({ tournamentId, boardNumber, originalSeat, userId, board }) {
+    if (!PROVENANCE_ON) return provenanceUnavailable();
+    const dealFingerprint = boardDealFingerprint(board);
+    if (dealFingerprint === '') return { error: 'board_not_found', detail: 'the board row this start was authorized against has no readable deal; nothing was written' };
+    const scope = { tournamentId: eq(tournamentId), boardNumber: eq(boardNumber), userId: eq(userId) };
+    if (scope.userId === '') return { error: 'bad_request', detail: 'the verified caller identity is required to authorize an attempt' };
+
+    const existing = await findAttemptRow(scope);
+    if (existing.unavailable) return { error: existing.reason ?? 'tournament_read_unreadable', detail: existing.detail };
+    if (existing.conflict) {
+      return {
+        error: 'attempt_identity_unverified',
+        detail: `storage holds more than one attempt row for this player and board, so no single authorized start can be named; nothing was written and nothing was deleted; the migration's ${PROVENANCE.startUnique.table} unique on (${scope.tournamentId}, ${scope.boardNumber}, ${scope.userId}) is what prevents this state`,
+        retryable: false,
+        requires: 'operator'
+      };
+    }
+    if (existing.row) {
+      const divergence = attemptProvenanceDivergence(existing.row, {
+        ...scope,
+        provenanceSource: 'server_start',
+        recordedHandId: eq(existing.row[C.attempts.recordedHandId])
+      });
+      if (divergence.length > 0) {
+        return {
+          error: 'attempt_identity_unverified',
+          detail: `the stored start row does not hold the identity this request authorized (divergent column(s): ${divergence.join(', ')}); no start is reported and nothing was deleted`,
+          retryable: false,
+          requires: 'operator'
+        };
+      }
+      // STATE AGAINST HAND ID, the same contradiction test the bind applies: a row this lifecycle wrote is
+      // `authorized` with no recording or `recorded` with one, and anything else was changed by something
+      // outside this relay. The state is refused BEFORE the filed-row answer below, so a row that claims to
+      // be recorded without a recording cannot be re-opened by starting it again.
+      const rowState = eq(existing.row[C.attempts.provenanceState]);
+      const contradiction = (rowState === 'authorized') !== (eq(existing.row[C.attempts.recordedHandId]) === '')
+        || !PROVENANCE.state.includes(rowState);
+      if (contradiction) {
+        return {
+          error: 'attempt_identity_unverified',
+          detail: `the stored row for this player and board carries a lifecycle state this relay never writes for it (${rowState || 'empty'}); it is neither reported as an authorized start nor re-opened, and nothing was changed`,
+          retryable: false,
+          requires: 'operator'
+        };
+      }
+      if (eq(existing.row[C.attempts.recordedHandId]) !== '') {
+        // Filed already. Re-opening it would erase the recording link, so this refuses rather than
+        // inventing a second start the table's own unique forbids.
+        return {
+          error: 'attempt_already_recorded',
+          detail: `this account's attempt on board ${scope.boardNumber} of this tournament is already recorded; one attempt row per player per board is the rule the authorized-start lifecycle runs on`,
+          recorded_hand_id: eq(existing.row[C.attempts.recordedHandId])
+        };
+      }
+      if (eq(existing.row[C.attempts.provenanceBoardFp]) !== dealFingerprint) {
+        return {
+          error: 'board_deal_changed',
+          detail: `the open start on board ${scope.boardNumber} was authorized against a deal that is no longer the stored one (the set was re-imported or edited); re-starting would file a play of one board's deal under another's identity, so it is refused; file the attempt on a fresh start after the operator clears this row`,
+          retryable: false,
+          requires: 'operator'
+        };
+      }
+      return shapeAttempt(existing.row, { replayed: true });
+    }
+
+    const body = {
+      [C.attempts.tournamentId]: scope.tournamentId,
+      [C.attempts.boardNumber]: scope.boardNumber,
+      [C.attempts.originalSeat]: eq(originalSeat),
+      [C.attempts.userId]: scope.userId,
+      // NULL, deliberately, and the DDL has to keep the column nullable: an authorized start has no
+      // recording yet, and an empty string here would collide with every OTHER open start on the existing
+      // UNIQUE(recorded_hand_id) — two players starting two different boards would be refused as
+      // duplicates of each other.
+      [C.attempts.recordedHandId]: null,
+      [C.attempts.provenanceSource]: 'server_start',
+      [C.attempts.provenanceState]: 'authorized',
+      [C.attempts.provenanceBoardFp]: dealFingerprint,
+      [C.attempts.provenanceHand]: 'unverified'
+    };
+    const created = await run(CREATE(T.attempts, body));
+    if (!created.ok) {
+      if (created.duplicate) {
+        // Either the (tournament, board, player) unique fired under a concurrent start — the honest answer
+        // is "the start exists, read it", and this re-read is what makes the pair of concurrent starts
+        // converge on ONE row — or the vendor refused for a reason this relay cannot tell apart. It never
+        // reports success on a write it did not see land.
+        const raced = await findAttemptRow(scope);
+        if (raced.row && !raced.conflict) return shapeAttempt(raced.row, { replayed: true });
+        return { error: 'duplicate_attempt_start', detail: 'an attempt start row for this player and board already exists' };
+      }
+      return { error: created.reason, detail: created.detail };
+    }
+    const startId = newIdOf(created.body);
+    const confirmed = startId
+      ? await one(T.attempts, `${C.attempts.id}=${encodeURIComponent(startId)}`)
+      : await one(T.attempts, `${C.attempts.tournamentId}=${encodeURIComponent(scope.tournamentId)}&${C.attempts.boardNumber}=${encodeURIComponent(scope.boardNumber)}&${C.attempts.userId}=${encodeURIComponent(scope.userId)}`);
+    if (!confirmed || confirmed.unavailable) {
+      return { error: 'write_unverified', detail: 'the authorized start row could not be read back' };
+    }
+    const divergence = attemptProvenanceDivergence(confirmed, {
+      ...scope,
+      // The row this request created must hold NO recording: an authorized start that read back with a
+      // hand id attached is not a start, it is a filed attempt somebody opened from outside this relay.
+      recordedHandId: '',
+      provenanceSource: 'server_start',
+      provenanceState: 'authorized',
+      provenanceBoardFp: dealFingerprint
+    });
+    if (divergence.length > 0) {
+      return {
+        error: 'attempt_identity_unverified',
+        detail: `the start row read back does not carry the provenance this authorized play wrote (divergent column(s): ${divergence.join(', ')}); it is not reported as an authorized start, and it is left in storage for an operator because this request cannot tell whose row it is`,
+        retryable: false,
+        requires: 'operator'
+      };
+    }
+    return shapeAttempt(confirmed);
+  }
+
+  /**
+   * THE BIND: a session that the server already authorized to play this board names the recording of that
+   * play. This method no longer CREATES an attempt row — `startAttempt` did, from server-derived bytes,
+   * before this request existed — and that inversion is the whole of the provenance change:
+   *
+   *   · a submission with NO authorized start behind it is refused (`attempt_not_authorized`). Personal-library
+   *     hands, ordinary random games, club plays and anything else a browser can name arrive as submissions,
+   *     and a submission cannot open a tournament attempt;
+   *   · a hand id the caller does not own, or that no recorded-hand bridge can resolve, is refused
+   *     (`recorded_hand_unverified`), and the two answers are BYTE-IDENTICAL so the route stays what it
+   *     always was — not an existence oracle over other people's recordings;
+   *   · a hand the caller owns but whose own board reference contradicts the authorized
+   *     tournament/board is refused (`recorded_hand_scope_mismatch`) — reachable only for the caller's own
+   *     recording, so it discloses nothing about anybody else's;
+   *   · the write is an UPDATE of the server's own row, so `provenance_source`, `provenance_state` and
+   *     `provenance_board_fp` are never taken from a body, and the request surface is unchanged:
+   *     `board_number`, `original_seat`, `recorded_hand_id`, nothing else (`client_identity_refused`).
+   *
+   * The narrow recorded-hand read is an OWNERSHIP/CONSISTENCY check, not the origin proof — the origin
+   * proof is the start row. A deployment that has not wired that read still records server-authoritative
+   * origin; it records `provenance_hand:'unverified'` instead of claiming a check it did not run.
+   *
+   * THE READ-BACK IS EVIDENCE, NOT A CONFIRMATION (unchanged from 2026-12-02): every role the route
+   * derived is re-asserted on the stored row, and divergence answers `attempt_identity_unverified` (502,
+   * `retryable:false`, `requires:'operator'`) rather than reporting a recorded attempt. The divergent row
+   * is left in place for the reason stated there — deleting a row this method cannot attribute would be an
+   * unauthorized write of its own.
+   */
+  async function recordAttempt({ tournamentId, boardNumber, recordedHandId, originalSeat, userId, board = null }) {
     const handId = eq(recordedHandId);
     if (handId === '') return { error: 'invalid_recorded_hand_id', detail: 'recorded_hand_id is required' };
-    const body = {
-      [C.attempts.tournamentId]: eq(tournamentId),
-      [C.attempts.boardNumber]: eq(boardNumber),
-      [C.attempts.recordedHandId]: handId,
-      [C.attempts.originalSeat]: eq(originalSeat),
-      [C.attempts.userId]: eq(userId)
-    };
-    const result = await run(CREATE(T.attempts, body));
-    if (!result.ok) {
-      if (!result.duplicate) return { error: result.reason, detail: result.detail };
-      // UNIQUE(recorded_hand_id) fired. Look at the row that holds it: the SAME attempt re-sent is a
-      // replay, and answering 409 for it would make a client that retried after a timeout believe it
-      // lost its own write. A DIFFERENT attempt on that hand id is a caller error, and `bad_request`
-      // because there is no conflict reason in the published vocabulary that means "that recording is
-      // already filed elsewhere".
-      const existing = await one(T.attempts, `${C.attempts.recordedHandId}=${encodeURIComponent(handId)}`);
-      if (existing && !existing.unavailable
-        && eq(existing[C.attempts.tournamentId]) === eq(tournamentId)
-        && eq(existing[C.attempts.boardNumber]) === eq(boardNumber)
-        && eq(existing[C.attempts.userId]) === eq(userId)) {
-        // The replay is reported from the row, with the hand id re-asserted rather than assumed: the
-        // lookup was BY that id, so a row that does not actually hold it is not this attempt's replay.
-        const replayDivergence = attemptProvenanceDivergence(existing, { tournamentId, boardNumber, recordedHandId: handId, userId });
-        if (replayDivergence.length > 0) {
-          return {
-            error: 'attempt_identity_unverified',
-            detail: `a row was found for that recorded_hand_id but it does not hold the attempt this request authorized (divergent column(s): ${replayDivergence.join(', ')}); no attempt is reported and nothing was deleted; retrying the same request reaches this same row and answers the same way`,
-            // NOT transient, and the payload has to say so. See the block above the fresh-write guard.
-            retryable: false,
-            requires: 'operator'
-          };
-        }
-        return shapeAttempt(existing, { replayed: true });
-      }
-      return { error: 'bad_request', detail: `recorded_hand_id "${handId}" is already recorded as a different attempt` };
+    if (!PROVENANCE_ON) return provenanceUnavailable();
+    const scope = { tournamentId: eq(tournamentId), boardNumber: eq(boardNumber), userId: eq(userId) };
+    if (scope.userId === '') return { error: 'bad_request', detail: 'the verified caller identity is required to record an attempt' };
+
+    // ── 1. the server-authorized start this submission is allowed to complete ─────────────
+    const located = await findAttemptRow(scope);
+    if (located.unavailable) return { error: located.reason ?? 'tournament_read_unreadable', detail: located.detail };
+    if (located.conflict) {
+      return {
+        error: 'attempt_identity_unverified',
+        detail: `storage holds more than one attempt row for this player and board, so this submission cannot be bound to a single authorized start; nothing was written and nothing was deleted; the migration's ${PROVENANCE.startUnique.table} unique on (tournament_id, board_number, player_user_id) is what prevents this state`,
+        retryable: false,
+        requires: 'operator'
+      };
     }
-    const attemptId = newIdOf(result.body);
-    const confirmed = attemptId
-      ? await one(T.attempts, `${C.attempts.id}=${encodeURIComponent(attemptId)}`)
-      : await one(T.attempts, `${C.attempts.recordedHandId}=${encodeURIComponent(handId)}`);
+    const start = located.row;
+    if (!start) {
+      return {
+        error: 'attempt_not_authorized',
+        detail: `this session has no server-authorized start on board ${scope.boardNumber} of this tournament, so the named recording cannot be filed as a tournament attempt; play the board through the start route, which authorizes the session, the set, the board and the stored deal, then record the attempt against that start`,
+        retryable: false
+      };
+    }
+    const startDivergence = attemptProvenanceDivergence(start, {
+      ...scope,
+      provenanceSource: 'server_start',
+      recordedHandId: eq(start[C.attempts.recordedHandId])
+    });
+    if (startDivergence.length > 0) {
+      return {
+        error: 'attempt_identity_unverified',
+        detail: `the start row this submission was bound to does not hold the identity this request authorized (divergent column(s): ${startDivergence.join(', ')}); nothing is reported and nothing was deleted`,
+        retryable: false,
+        requires: 'operator'
+      };
+    }
+    /* THE STATE HAS TO AGREE WITH THE HAND ID, and this is the check that makes "unknown provenance fails
+     * closed" a property of the row rather than of a code path. `authorized` with a hand id, `recorded`
+     * without one, and any value the relay never writes are all contradictions: something other than this
+     * lifecycle changed the row, so it is not an authorization this request may complete. They are refused
+     * as a group, with the state NAMED but no other column's value echoed, because a divergent row can
+     * hold another player's identifiers. */
+    const startState = eq(start[C.attempts.provenanceState]);
+    const stateContradiction = (startState === 'authorized' && eq(start[C.attempts.recordedHandId]) !== '')
+      || (startState === 'recorded' && eq(start[C.attempts.recordedHandId]) === '')
+      || !PROVENANCE.state.includes(startState);
+    if (stateContradiction) {
+      return {
+        error: 'attempt_identity_unverified',
+        detail: `the row this submission was bound to carries a lifecycle state this relay never writes for it (${startState || 'empty'}), so it is not a server-authorized start; nothing is reported and nothing was deleted; an operator has to decide what that row is`,
+        retryable: false,
+        requires: 'operator'
+      };
+    }
+    const alreadyFiled = eq(start[C.attempts.recordedHandId]) !== '';
+    if (alreadyFiled && eq(start[C.attempts.recordedHandId]) !== handId) {
+      return {
+        error: 'attempt_already_recorded',
+        detail: `board ${scope.boardNumber} of this tournament is already recorded for this account against a different recording; one attempt row per player per board is the rule the authorized-start lifecycle runs on, so a second recording is refused rather than filed beside the first`,
+        retryable: false
+      };
+    }
+    const startedAgainst = eq(start[C.attempts.provenanceBoardFp]);
+
+    // ── 2. the recording relationship, as far as a NARROW READ can carry it ───────────────
+    // One refusal name for "absent", "not yours" and "unreadable-by-you": distinguishing them would turn
+    // this route into an oracle over whether somebody else holds a recording with that id.
+    let handVerified = false;
+    let handScope = null;
+    if (handBridge) {
+      let resolved = null;
+      try {
+        resolved = await handBridge.resolveHand({ handId, userId: scope.userId });
+      } catch {
+        resolved = { unavailable: true };
+      }
+      if (resolved?.unavailable) {
+        // Fail closed. A bridge that cannot answer is not a bridge that found nothing, and filing an
+        // attempt while claiming the recording was checked would be the invention this whole path exists
+        // to stop. The start row is left open, so the player can retry once the read is working.
+        return {
+          error: 'provenance_bridge_unavailable',
+          detail: 'the recorded-hand ownership read this deployment configured for tournament attempts could not be consulted, so the recording was not verified and the attempt was not filed; the authorized start remains open',
+          retryable: true
+        };
+      }
+      // The bridge is asked for `handId`, so the id is the lookup key and not evidence that can be
+      // independently contradicted. What IS evidence is the OWNER column of the row it handed back.
+      const owner = eq(resolved?.user_id ?? resolved?.userId);
+      if (!resolved || owner === '' || owner !== scope.userId) {
+        return {
+          error: 'recorded_hand_unverified',
+          detail: `the recorded hand named by this submission is not one this session can show, or it could not be resolved at all; it is not filed as a tournament attempt, and the authorized start remains open`,
+          retryable: false
+        };
+      }
+      handVerified = true;
+      handScope = resolved.board_ref ?? resolved.boardRef ?? null;
+    }
+    if (handBridge) {
+      const namedTournament = handScope ? eq(handScope.tournament_id ?? handScope.tournamentId) : '';
+      const namedBoard = handScope ? eq(handScope.board_number ?? handScope.boardNumber) : '';
+      const namesAnotherFamily = handScope
+        ? eq(handScope.club_id ?? handScope.clubId) !== '' || eq(handScope.collection_id ?? handScope.collectionId) !== ''
+        : false;
+      const mismatch = !handScope
+        || namedTournament === '' || namedBoard === ''
+        || namesAnotherFamily
+        || namedTournament !== scope.tournamentId
+        || namedBoard !== scope.boardNumber;
+      if (mismatch) {
+        /* A recording that does not identify THIS tournament and THIS board is not the other half of the
+         * provenance, whatever else is true about it — including the case where it is the caller's own hand
+         * from their personal library or an ordinary random game and simply names no board at all. That is
+         * the shape of "a hand from somewhere else, filed here", which is the incident this path exists to
+         * prevent, so the absence is refused rather than read as consent.
+         *
+         * The consequence is stated plainly because it is a deployment decision: configuring a hand bridge
+         * means requiring the recording to carry a resolvable board reference. A deployment whose recorded
+         * hands carry none must leave the bridge unwired and accept `provenance_hand:'unverified'` —
+         * origin still proven by the start row, the recording relationship honestly not claimed. */
+        return {
+          error: 'recorded_hand_scope_mismatch',
+          detail: 'the recorded hand named by this submission does not identify the tournament and board this session was authorized to play, so it is not filed as that board\u2019s attempt; the authorized start remains open',
+          retryable: false
+        };
+      }
+    }
+
+    // ── 3. the replay answer, from the row, never from the request ────────────────────────
+    if (alreadyFiled) {
+      // Same hand id on the same row: the attempt the caller is re-sending. The hand id is RE-ASSERTED on
+      // the row rather than assumed, and the provenance roles are checked again after the read.
+      const replayDivergence = attemptProvenanceDivergence(start, {
+        ...scope,
+        recordedHandId: handId,
+        provenanceSource: 'server_start',
+        provenanceState: 'recorded',
+        provenanceBoardFp: startedAgainst
+      });
+      if (replayDivergence.length > 0) {
+        return {
+          error: 'attempt_identity_unverified',
+          detail: `a row was found for that recorded_hand_id but it does not hold the attempt this request authorized (divergent column(s): ${replayDivergence.join(', ')}); no attempt is reported and nothing was deleted; retrying the same request reaches this same row and answers the same way`,
+          retryable: false,
+          requires: 'operator'
+        };
+      }
+      return shapeAttempt(start, { replayed: true });
+    }
+
+    // ── 4. the bind itself ───────────────────────────────────────────────────────────────
+    const changes = {
+      [C.attempts.recordedHandId]: handId,
+      [C.attempts.provenanceState]: 'recorded',
+      [C.attempts.provenanceHand]: handVerified ? 'verified' : 'unverified'
+    };
+    // The seat the caller named is filled in only if the start left it empty: it is presentation, and a
+    // row the server wrote at start is the row that says what was played.
+    if (eq(originalSeat) !== '' && eq(start[C.attempts.originalSeat]) === '') {
+      changes[C.attempts.originalSeat] = eq(originalSeat);
+    }
+    const written = await run(UPDATE(T.attempts, eq(start[C.attempts.id]), changes));
+    if (!written.ok) {
+      if (written.duplicate) {
+        const holder = await one(T.attempts, `${C.attempts.recordedHandId}=${encodeURIComponent(handId)}`);
+        if (holder && !holder.unavailable && eq(holder[C.attempts.id]) === eq(start[C.attempts.id])) {
+          return shapeAttempt(holder, { replayed: true });
+        }
+        return { error: 'bad_request', detail: `recorded_hand_id "${handId}" is already recorded as a different attempt` };
+      }
+      return { error: written.reason, detail: written.detail };
+    }
+    const confirmed = await one(T.attempts, `${C.attempts.id}=${encodeURIComponent(eq(start[C.attempts.id]))}`);
     if (!confirmed || confirmed.unavailable) {
       // Deliberately WITHOUT `retryable: false`. This is the genuinely-possibly-transient case — a read
       // that failed or returned nothing — and it is the discriminator that makes the flag mean something
-      // on the two guards below. If every 502 on this path carried the flag, the flag would be a constant
-      // and a client branching on it would learn nothing.
+      // on the guards beside it. If every 502 on this path carried the flag, it would be a constant and a
+      // client branching on it would learn nothing.
       return { error: 'write_unverified', detail: 'the attempt row could not be read back' };
     }
-    // THE POINT OF THIS GUARD: "a row came back" is not "the row that came back is the one this session
-    // was authorized to write". The expected values are the ones the ROUTE derived — tournamentId from a
-    // header row it read from storage, userId from the authenticated session, boardNumber from the board
-    // row that had to exist — so nothing here depends on a browser-supplied provenance field.
-    const divergence = attemptProvenanceDivergence(confirmed, { tournamentId, boardNumber, recordedHandId: handId, userId });
+    // THE POINT OF THIS GUARD (unchanged): "a row came back" is not "the row that came back is the one
+    // this session was authorized to write". Every expected value was derived by the ROUTE or written by
+    // the SERVER at start — the tournament from the header row it read, the player from the authenticated
+    // session, the board from the board row that had to exist, the deal fingerprint from the stored deal —
+    // so nothing here depends on a browser-supplied provenance field.
+    const divergence = attemptProvenanceDivergence(confirmed, {
+      ...scope,
+      recordedHandId: handId,
+      provenanceSource: 'server_start',
+      provenanceState: 'recorded',
+      provenanceBoardFp: startedAgainst,
+      provenanceHand: handVerified ? 'verified' : 'unverified'
+    });
     if (divergence.length > 0) {
-      /* WHY THE PAYLOAD CARRIES `retryable: false` AND `requires: 'operator'`.
-       *
-       * The status is 502, and a bare 502 reads as "temporarily unavailable, back off and retry". Here
-       * that advice is WRONG in a provable way: the write already landed, the landed row diverges from
-       * what this session was authorized to write, and this method deliberately does NOT delete it
-       * (deleting a row whose owner it cannot establish would be an unauthorized write). So a retry
-       * re-issues the same `recorded_hand_id`, UNIQUE(recorded_hand_id) fires, the replay lookup finds
-       * THAT SAME ROW, the same divergence test runs against the same stored values, and the answer is
-       * the same 502 — for as long as the row stands. The retry cannot succeed; only an operator acting
-       * on storage can end it. Arm `V8` measures that loop rather than asserting it.
-       *
-       * This is the same distinction the game-deletion work recorded for this repository
-       * (ADMIN-GAME-DELETION-EVIDENCE.md §3): a transport failure means storage was never consulted and
-       * "try later" is right, while a refusal where storage ANSWERED is not a wait — mapping the second
-       * onto a service-unavailable shape "would tell an administrator to wait for something that will
-       * never recover". The status stays 502 (the fault is on the storage/relay side, not the caller's,
-       * so a 4xx would blame the player for it); what was missing was the machine-readable signal that
-       * this one is terminal. `requires` names who can end it, so a client does not have to parse prose.
-       *
-       * Additive only, following `failedBoardNumbers` at tournamentAuthorization.js:876-878: the
-       * `{error, detail}` envelope every caller already depends on is unchanged.
-       */
       return {
         error: 'attempt_identity_unverified',
         detail: `the attempt row read back does not match what this session was authorized to write (divergent column(s): ${divergence.join(', ')}); it is not reported as a recorded attempt, and it is left in storage for an operator because this request cannot tell whose row it is; retrying the same request reaches this same row and answers the same way`,
@@ -1180,8 +1575,10 @@ function createTournamentNcbStore({ client, schema, clubBridge }) {
     setVisibility,
     setStatus,
     deleteTournament,
-    // attempts
+    // attempts — THE SERVER-AUTHORIZED LIFECYCLE. `startAttempt` is the write that creates the row and its
+    // provenance; `recordAttempt` completes the row the server created and cannot create one of its own.
     listAttempts,
+    startAttempt,
     recordAttempt,
     // management aggregates derived from the same attempt rows (no new storage)
     listParticipants,
@@ -1195,6 +1592,11 @@ module.exports = {
   createTournamentNcbStore,
   rowsOf,
   DUPLICATE_KEY,
+  // Exported for the gate on the same footing as `rowsOf` and `DUPLICATE_KEY`: the deal fingerprint is the
+  // byte the provenance guard compares, so an arm must exercise THE FUNCTION THE STORE USED to write it,
+  // not a re-implementation that can drift and certify a stale start as unchanged.
+  boardDealFingerprint,
+  PROVENANCE,
   // Exported for the gate on the same footing as `rowsOf` and `DUPLICATE_KEY`: the arms must exercise
   // THE RULE THE STORE ACTUALLY USES, not a copy of it that can drift. `containsSensitiveShape` is the
   // gate, so a test that only checks rendered output could pass while the gate itself rot.

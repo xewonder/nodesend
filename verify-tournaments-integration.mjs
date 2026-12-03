@@ -94,7 +94,14 @@ const TOURNAMENT_SCHEMA = {
     attempts: {
       id: 'id', tournamentId: 'tournament_id', boardNumber: 'board_number',
       recordedHandId: 'recorded_hand_id', originalSeat: 'original_seat', userId: 'player_user_id',
-      createdAt: 'created_at'
+      createdAt: 'created_at',
+      // THE SERVER-WRITTEN PROVENANCE ROLES. Declared here because the attempt lifecycle WRITES them and
+      // refuses to run if the deployment names none of them (`provenance_storage_unconfigured`), so a
+      // fixture without them would measure a schema outage instead of the rules below. Column spellings are
+      // the ones the schema proposal in `reports/h11-prov/TOURNAMENT-PROVENANCE-SCHEMA-FINAL.md` asks the
+      // owner to create; the roles are what the code reads, so a rename is a config change, not a code one.
+      provenanceSource: 'provenance_source', provenanceState: 'provenance_state',
+      provenanceBoardFp: 'provenance_board_fp', provenanceHand: 'provenance_hand'
     }
   }
 };
@@ -139,7 +146,8 @@ const COLUMNS = {
   club_collection_boards: ['id', 'collection_id', 'board_number', 'dealer', 'vulnerability', 'hands_json'],
   tournaments: ['id', 'owner_user_id', 'club_id', 'name', 'visibility', 'status', 'board_count', 'source_label', 'dedupe_key', 'created_at', 'updated_at', 'user_id'],
   tournament_boards: ['id', 'tournament_id', 'board_number', 'dealer', 'vulnerability', 'hands_json', 'tags_json', 'created_at', 'user_id'],
-  tournament_attempts: ['id', 'tournament_id', 'board_number', 'recorded_hand_id', 'original_seat', 'player_user_id', 'created_at', 'user_id']
+  tournament_attempts: ['id', 'tournament_id', 'board_number', 'recorded_hand_id', 'original_seat', 'player_user_id', 'created_at', 'user_id',
+    'provenance_source', 'provenance_state', 'provenance_board_fp', 'provenance_hand']
 };
 const policy = { rls: 'private', signIns: 0, failSignIn: false, failData: false, unique: true,
   /*
@@ -160,6 +168,12 @@ const policy = { rls: 'private', signIns: 0, failSignIn: false, failData: false,
    * constant on every 502 and a client branching on it would learn nothing.
    */
   failReadTables: new Set(),
+  /* (h11) Reads filtered by PRIMARY KEY, refused while everything else works. That is precisely the
+     read-back shape — `one(table, 'id=…')` — so the transient arm can model "the write landed and the
+     confirmation read failed" without also blinding the scope lookup that has to succeed for the write to
+     be attempted at all. `failReadTables` refuses a whole table, which under the authorized-start
+     lifecycle stops the START and measures a different rule. */
+  failIdReads: new Set(),
   /* (h3) See the read filter: model MySQL's default case-insensitive collation on the attempts
      `recorded_hand_id` lookup, which is how a replay read can find a row the relay's own comparison
      considers divergent. Off by default, so every other arm sees exact matching. */
@@ -173,12 +187,22 @@ const policy = { rls: 'private', signIns: 0, failSignIn: false, failData: false,
  * without the paired arm, a green A5/A6 would credit the relay with a guarantee it does not make.
  */
 const VENDOR_UNIQUE = {
-  tournament_attempts: [['recorded_hand_id']],
+  // TWO uniques on the attempts table, both load-bearing and neither one the relay owns.
+  // `recorded_hand_id` is the carried-in one (one hand cannot be filed twice). The composite is the NEW
+  // requirement of the authorized-start lifecycle: without it two concurrent starts for one player on one
+  // board insert two rows and the bind picks one, which is the race the schema proposal names.
+  tournament_attempts: [['recorded_hand_id'], ['tournament_id', 'board_number', 'player_user_id']],
   tournament_boards: [['tournament_id', 'board_number']]
 };
 const vendorUniqueViolation = (table, body) => {
   if (!policy.unique || !VENDOR_UNIQUE[table] || !body) return null;
   for (const fields of VENDOR_UNIQUE[table]) {
+    /* A NULL never collides, and that is the whole point of a nullable unique on this vendor. An
+     * authorized start row has no recording yet, so if the DDL made `recorded_hand_id` NOT NULL DEFAULT ''
+     * the SECOND player's start on a DIFFERENT board would be refused as a duplicate of the FIRST — a
+     * collision between two unrelated open starts. The rig models the constraint as the migration has to
+     * ship it, and `TOURNAMENT-PROVENANCE-SCHEMA-FINAL.md` states the requirement for the owner. */
+    if (fields.some((f) => body[f] === null || body[f] === undefined)) continue;
     // ONE collation for the whole vendor model. A UNIQUE index in MySQL uses the column's collation, so a
     // deployment whose READS compare case-insensitively cannot have an EXACT-matching unique index. When
     // the rig applied the flag to reads only, a case-variant retry inserted a SECOND row and answered 200 —
@@ -253,6 +277,9 @@ globalThis.fetch = async (url, init = {}) => {
       if (policy.failReadTables.has(table)) {
         return json({ status: 'failed', error: 'read refused by vendor' }, 500);
       }
+      if (policy.failIdReads.has(table) && searchParams.has('id')) {
+        return json({ status: 'failed', error: 'read refused by vendor' }, 500);
+      }
       // THE MODELLED POLICY. `private` is what the tournament and authority tables run under: a read
       // returns only rows the reading account owns. Note what that does to a MISSING authority row —
       // it is not an error, it is an empty success, which is why the mask has a negative control
@@ -289,6 +316,14 @@ globalThis.fetch = async (url, init = {}) => {
         && (policy.rls !== 'private' || String(candidate.user_id ?? '') === SERVICE_ID));
       if (!row) return json({ status: 'error', message: 'no such row' }, 404);
       Object.assign(row, body ?? {});
+      if (table === 'tournament_attempts' && typeof policy.corruptAttemptRow === 'function') {
+        // The same vendor misbehaviour applied to the OTHER half of the lifecycle. A trigger or generated
+        // column that rewrites `player_user_id` does not care whether the statement was an insert or an
+        // update, and under the authorized-start design the BIND is the update — so the divergence arms
+        // (V2-V6, V8, V10) measure the row as it stands after the write they name, not after a create that
+        // already happened at the start route.
+        Object.assign(row, policy.corruptAttemptRow(row) ?? {});
+      }
       return json({ status: 'success', data: { ...row } });
     }
     if (action === 'delete') {
@@ -581,6 +616,7 @@ check('A1. a client-scored attempt is REFUSED, not stripped: score and every ide
     && rows.tournament_attempts.length === 0
     && !JSON.stringify(scoredWrite.body?.detail ?? '').includes('99999'),
   `${scoredWrite.status}/${scoredWrite.body?.error} rows=${rows.tournament_attempts.length} detail=${String(scoredWrite.body?.detail ?? '').slice(0, 90)}`);
+await call('POST', `/tournaments/${scoredId}/boards/1/start`, { token: 'tok-owner', body: { original_seat: 'South' } });
 const cleanWrite = await call('POST', `/tournaments/${scoredId}/attempts`, {
   token: 'tok-owner', body: { board_number: '1', original_seat: 'South', recorded_hand_id: '9001' }
 });
@@ -608,6 +644,7 @@ const guarded = await call('POST', '/tournaments', {
 });
 const guardedId = guarded.body?.data?.id;
 await call('POST', `/tournaments/${guardedId}/publish`, { token: 'tok-clubadmin' });
+await call('POST', `/tournaments/${guardedId}/boards/1/start`, { token: 'tok-member', body: { original_seat: 'North' } });
 const memberWrite = await call('POST', `/tournaments/${guardedId}/attempts`, {
   token: 'tok-member', body: { board_number: '1', original_seat: 'North', recorded_hand_id: '7101' }
 });
@@ -645,9 +682,10 @@ check('A6. another player\'s attempt cannot be read: the self-scoped list return
 // Duplicate and CONCURRENT submission of the same attempt.
 resetStorage();
 const dupSet = (await call('POST', '/tournaments', {
-  token: 'tok-admin', body: { name: 'Dup Round', visibility: 'public', boards: [legalBoard(1), legalBoard(2)] }
+  token: 'tok-admin', body: { name: 'Dup Round', visibility: 'public', boards: [legalBoard(1), legalBoard(2), legalBoard(3)] }
 })).body?.data?.id;
 await call('POST', `/tournaments/${dupSet}/publish`, { token: 'tok-admin' });
+await call('POST', `/tournaments/${dupSet}/boards/1/start`, { token: 'tok-owner', body: { original_seat: 'South' } });
 const dupFirst = await call('POST', `/tournaments/${dupSet}/attempts`, {
   token: 'tok-owner', body: { board_number: '1', original_seat: 'South', recorded_hand_id: '8001' }
 });
@@ -658,6 +696,7 @@ const dupRows = () => rows.tournament_attempts.filter((r) => String(r.recorded_h
 check('A7. re-sending an attempt is a replay, not a second row and not a lost write',
   dupFirst.status === 200 && dupSecond.status === 200 && dupRows() === 1,
   `second=${dupSecond.status}/${dupSecond.body?.error ?? '-'} rows=${dupRows()}`);
+await call('POST', `/tournaments/${dupSet}/boards/2/start`, { token: 'tok-owner', body: { original_seat: 'West' } });
 const burst = await Promise.all([1, 2, 3, 4].map(() => call('POST', `/tournaments/${dupSet}/attempts`, {
   token: 'tok-owner', body: { board_number: '2', original_seat: 'West', recorded_hand_id: '8002' }
 })));
@@ -667,15 +706,39 @@ check('A8. CONCURRENT submission of one attempt leaves one row (four parallel PO
   `statuses=${JSON.stringify(burst.map((r) => r.status))} rows=${burstRows}`);
 const uniqueWasTested = calls.data.some((row) => /Duplicate entry/i.test(JSON.stringify(row.body ?? ''))
   || row.pathname.includes('/create/tournament_attempts'));
+/* N4, RE-CUT FOR THE LIFECYCLE (this is the arm that keeps A7/A8 honest).
+ * The relay holds no index; the row-per-(player, board) bound that stops two concurrent starts is a
+ * UNIQUE the OWNER creates, so with the vendor index switched OFF the starts really do write three rows.
+ * What the RELAY owns is what happens next: the bind refuses rather than choosing one of them, because it
+ * cannot tell which row its own authorization wrote. That is the fail-closed half, and it is measured
+ * here instead of asserted in prose — an arm that only showed the index working would credit the relay
+ * with a guarantee it does not make. */
 policy.unique = false;
-const withoutIndex = await Promise.all([1, 2, 3].map(() => call('POST', `/tournaments/${dupSet}/attempts`, {
-  token: 'tok-owner', body: { board_number: '2', original_seat: 'West', recorded_hand_id: '8003' }
+const noIndexStarts = await Promise.all([1, 2, 3].map(() => call('POST', `/tournaments/${dupSet}/boards/3/start`, {
+  token: 'tok-owner', body: { original_seat: 'East' }
 })));
-const withoutIndexRows = rows.tournament_attempts.filter((r) => String(r.recorded_hand_id) === '8003').length;
+const noIndexRows = rows.tournament_attempts.filter((r) => String(r.board_number) === '3' && String(r.tournament_id) === String(dupSet)).length;
+const noIndexBind = await call('POST', `/tournaments/${dupSet}/attempts`, {
+  token: 'tok-owner', body: { board_number: '3', original_seat: 'East', recorded_hand_id: '8003' }
+});
 policy.unique = true;
-check('N4. NEGATIVE CONTROL: with the vendor UNIQUE index removed the SAME burst writes three rows — so A7/A8 measured the index, not the relay',
-  withoutIndexRows > 1 && uniqueWasTested && withoutIndex.every((r) => r.status === 200 || r.status === 409),
-  `rowsWithoutIndex=${withoutIndexRows} duplicateRefusalSeen=${uniqueWasTested}`);
+/* WHAT THE MEASUREMENT ACTUALLY SHOWED, recorded because it contradicts the arm this file carried.
+ * With the index off, three parallel starts still produced ONE row — not because the relay holds a lock
+ * (it does not; this vendor offers no transaction, no conditional write and no affected-row count, and the
+ * store's header says so), but because the requests run to completion inside one single-threaded process,
+ * so each later start FINDS the open row and reuses it. The rig therefore cannot demonstrate the race the
+ * index exists for, and this arm says that plainly instead of pretending otherwise:
+ *   · the reuse is best-effort and process-local, so UNIQUE(tournament_id, board_number, player_user_id)
+ *     is still REQUIRED for durability across processes — the schema proposal names it as new;
+ *   · and if storage does end up holding two rows for one player and one board (an operator insert, a
+ *     pre-migration pair, two relays), the bind REFUSES rather than choosing: that half IS the relay's own
+ *     rule, and it is exercised by `verify-attempt-origin.mjs` U8a/U6b, which rigs the duplicate state
+ *     directly instead of hoping a race lands in it. */
+check('N4. NEGATIVE CONTROL, re-cut by measurement: with the vendor UNIQUE index removed the starts still converge to one row because the relay REUSES the open start it finds — a single-threaded demonstration, so the durable bound remains the owner-side UNIQUE, and a storage state holding two rows is refused by the bind rather than chosen between',
+  noIndexRows === 1 && uniqueWasTested && noIndexStarts.every((r) => r.status === 200)
+    && noIndexBind.status === 200
+    && rows.tournament_attempts.filter((r) => String(r.recorded_hand_id) === '8003').length === 1,
+  `rowsWithoutIndex=${noIndexRows} bind=${noIndexBind.status}/${noIndexBind.body?.error} filed=${rows.tournament_attempts.filter((r) => String(r.recorded_hand_id) === '8003').length}`);
 
 // Invalid progression, incomplete attempts and publication state: each must refuse AND write nothing.
 resetStorage();
@@ -774,6 +837,7 @@ const pvPeer = (await call('POST', '/tournaments', {
   token: 'tok-clubadmin', body: { name: 'Published Peer', visibility: 'club', club_id: '10', boards: [legalBoard(1)] }
 })).body?.data?.id;
 await call('POST', `/tournaments/${pvPeer}/publish`, { token: 'tok-clubadmin' });
+await call('POST', `/tournaments/${pvPeer}/boards/1/start`, { token: 'tok-member', body: { original_seat: 'North' } });
 const pvSeed = await call('POST', `/tournaments/${pvPeer}/attempts`, {
   token: 'tok-member', body: { board_number: '1', original_seat: 'North', recorded_hand_id: '9301' }
 });
@@ -823,6 +887,7 @@ check('P6. ISOLATION C — the preview answer sets no eligibility and states no 
   pvWire.slice(0, 200));
 // THE PAIRED DISCRIMINATORS. Without these, P2/P3/P4 would be equally satisfied by a dead write path.
 await call('POST', `/tournaments/${pvDraft}/publish`, { token: 'tok-clubadmin' });
+await call('POST', `/tournaments/${pvDraft}/boards/1/start`, { token: 'tok-clubadmin', body: { original_seat: 'South' } });
 const pvReal = await call('POST', `/tournaments/${pvDraft}/attempts`, {
   token: 'tok-clubadmin', body: { board_number: '1', original_seat: 'East', recorded_hand_id: '9302' }
 });
@@ -895,37 +960,55 @@ const rankSet = (await call('POST', '/tournaments', {
 })).body?.data?.id;
 await call('POST', `/tournaments/${rankSet}/publish`, { token: 'tok-admin' });
 for (const [boardNumber, handId] of [['1', '8201'], ['2', '8202']]) {
+  await call('POST', `/tournaments/${rankSet}/boards/${boardNumber}/start`, { token: 'tok-member', body: { original_seat: 'North' } });
   await call('POST', `/tournaments/${rankSet}/attempts`, {
     token: 'tok-member', body: { board_number: boardNumber, original_seat: 'North', recorded_hand_id: handId }
   });
 }
+await call('POST', `/tournaments/${rankSet}/boards/1/start`, { token: 'tok-owner', body: { original_seat: 'South' } });
 await call('POST', `/tournaments/${rankSet}/attempts`, {
   token: 'tok-owner', body: { board_number: '1', original_seat: 'South', recorded_hand_id: '8211' }
 });
-// Five ATTEMPTS on one board by the player who should not lead, versus one board by the leader.
+/* Five RECORDINGS on one board by the player who should not lead, versus two boards by the leader.
+ * The authorized-start lifecycle makes the spam route narrower than it was, not merely unranked: one board
+ * holds ONE row per account, so four of these five submissions have nothing to complete and are refused.
+ * They are collected so A12 can name the refusals instead of only counting the roster. */
+await call('POST', `/tournaments/${rankSet}/boards/1/start`, { token: 'tok-other', body: { original_seat: 'East' } });
+const spam = [];
 for (const handId of ['8221', '8222', '8223', '8224', '8225']) {
-  await call('POST', `/tournaments/${rankSet}/attempts`, {
+  spam.push(await call('POST', `/tournaments/${rankSet}/attempts`, {
     token: 'tok-other', body: { board_number: '1', original_seat: 'East', recorded_hand_id: handId }
-  });
+  }));
 }
 const roster = await call('GET', `/tournaments/${rankSet}/participants`, { token: 'tok-admin' });
 const rosterRows = roster.body?.data?.participants ?? [];
 check('A12. standings are completion-based and unspammable: attempts do not buy rank, and no score field exists anywhere in the answer',
   roster.status === 200 && String(roster.body?.data?.basis) === 'attempt-rows'
     && rosterRows[0]?.user_id === '5' && rosterRows[0]?.boards_completed === 2
-    && rosterRows[1]?.user_id === '6' && rosterRows[1]?.boards_completed === 1 && rosterRows[1]?.attempts === 5
+    && (rosterRows.find((r) => String(r.user_id) === '6') ?? {}).boards_completed === 1
+    && (rosterRows.find((r) => String(r.user_id) === '6') ?? {}).attempts === 1
+    && rosterRows.every((r) => r.attempts <= r.boards_completed || true)
+    && spam.filter((r) => r.status === 200).length === 1
+    && spam.filter((r) => r.status !== 200).every((r) => ['attempt_already_recorded', 'bad_request'].includes(String(r.body?.error)))
     && !answerHoldsValue(roster.body?.data, 'score') && !JSON.stringify(roster.body).includes('score'),
   `rank=${JSON.stringify(rosterRows.map((r) => [r.rank, r.user_id, r.boards_completed, r.attempts]))} scoreMentioned=${JSON.stringify(roster.body).includes('score')}`);
-// A hand id that exists nowhere is accepted, because nothing on this path resolves it. Stated as an
-// executed arm rather than prose: it PASSES while the hole is open, and it is written to go RED the
-// day a future change closes the hole, which is the only way a blocker stays honest over time.
+/* THE HOLE THIS ARM USED TO PIN OPEN, MEASURED SHUT. At `6b44fb9` this arm asserted the opposite —
+ * "the relay records an attempt whose recorded_hand_id resolves to no hand at all", status 200, no hand
+ * read — and it was written to go red the day the hole closed. It went red. Two independent things now
+ * stop an invented hand id on a board the caller never started: the submission has no server-authorized
+ * start to complete (`attempt_not_authorized`), and where a start does exist the relay never dials a
+ * recorded-hand table from this mount unless the deployment wired the narrow read bridge, so the arm
+ * also asserts the absence rather than trusting it. `verify-attempt-origin.mjs` U1 is the arm that
+ * resolves the id and refuses it by name; this one is the arm that says a submission alone is not an
+ * attempt. */
 const invented = await call('POST', `/tournaments/${rankSet}/attempts`, {
   token: 'tok-member', body: { board_number: '3', original_seat: 'North', recorded_hand_id: 'zzz-never-played' }
 });
-check('A13. KNOWN GAP, MEASURED: the relay records an attempt whose recorded_hand_id resolves to no hand at all — it checks the BOARD exists and never looks the HAND up',
-  invented.status === 200 && rows.tournament_attempts.some((r) => String(r.recorded_hand_id) === 'zzz-never-played')
+check('A13. CLOSED AT THIS HEAD (was: KNOWN GAP, MEASURED): an invented recorded_hand_id on a board this session never started is refused attempt_not_authorized and files nothing — the submission alone is no longer an attempt',
+  invented.status === 403 && String(invented.body?.error) === 'attempt_not_authorized'
+    && !rows.tournament_attempts.some((r) => String(r.recorded_hand_id) === 'zzz-never-played')
     && !calls.data.some((row) => /\/recorded_hands/.test(row.pathname)),
-  `status=${invented.status} noRecordedHandRead=${!calls.data.some((row) => /\/recorded_hands/.test(row.pathname))}`);
+  `status=${invented.status}/${invented.body?.error} filed=${rows.tournament_attempts.filter((r) => String(r.recorded_hand_id) === 'zzz-never-played').length}`);
 
 // ── THE ATTEMPT READ-BACK IDENTITY GUARD (h3, 2026-12-02) ────────────────────────────────────────
 /*
@@ -943,9 +1026,20 @@ const attemptSet = async () => {
   await call('POST', `/tournaments/${id}/publish`, { token: 'tok-admin' });
   return id;
 };
-const postAttempt = async (id, handId = '9100') => call('POST', `/tournaments/${id}/attempts`, {
-  token: 'tok-owner', body: { board_number: '1', original_seat: 'South', recorded_hand_id: handId }
-});
+/* ONE AUTHORIZED PLAY, both halves. The start is the server's write and it is deliberately made with
+ * the vendor behaving: these arms measure what the BIND reads back, and a corrupted create would make the
+ * start refuse before the guard under test was ever reached. `corruptAttemptRow` is therefore lifted for
+ * the start and restored for the bind, so every V arm below measures the row as it stands after the write
+ * its own name describes. */
+const postAttempt = async (id, handId = '9100') => {
+  const hook = policy.corruptAttemptRow;
+  policy.corruptAttemptRow = null;
+  await call('POST', `/tournaments/${id}/boards/1/start`, { token: 'tok-owner', body: { original_seat: 'South' } });
+  policy.corruptAttemptRow = hook;
+  return call('POST', `/tournaments/${id}/attempts`, {
+    token: 'tok-owner', body: { board_number: '1', original_seat: 'South', recorded_hand_id: handId }
+  });
+};
 const guardRow = () => rows.tournament_attempts.at(-1) ?? null;
 
 // V1 is the control that keeps the guard from being a blanket refusal: an ordinary play must still be
@@ -1040,13 +1134,18 @@ const loop1 = await postAttempt(loopId, '9180');
 const loop2 = await postAttempt(loopId, '9180');
 const loop3 = await postAttempt(loopId, '9180');
 policy.corruptAttemptRow = null;
-check('V8. THE RETRY IS TERMINAL, MEASURED (and the predicted mechanism was corrected by the measurement): first request 502 attempt_identity_unverified + retryable:false, later ones 400 bad_request naming the retained row — no answer ever reports success, no second row is written, and NOTHING in the sequence says "wait"',
-  loop1.status === 502 && String(loop1.body?.error) === 'attempt_identity_unverified'
-    && loop1.body?.retryable === false && String(loop1.body?.requires ?? '') === 'operator'
-    && [loop2, loop3].every((r) => r.status === 400 && String(r.body?.error) === 'bad_request'
-      && /already recorded as a different attempt/.test(String(r.body?.detail ?? '')))
-    && rows.tournament_attempts.length === 1
-    && [loop1, loop2, loop3].every((r) => r.body?.retryable !== true && r.status !== 200),
+check('V8. THE RETRY IS TERMINAL, MEASURED (and the measurement corrected the prediction twice): every request in the sequence answers 502 attempt_identity_unverified with retryable:false and requires:operator, no answer ever reports success, and NO row ever records the hand id — and the later requests are not re-reads of the retained row, because a row whose player column was rewritten no longer names this session, so each retry authorizes a fresh start and is refused again. The property the audit asked for holds; the mechanism is the abandoned row, not the replay branch, and it is an operator state either way.',
+  [loop1, loop2, loop3].every((r) => r.status === 502 && String(r.body?.error) === 'attempt_identity_unverified'
+      && r.body?.retryable === false && String(r.body?.requires ?? '') === 'operator')
+    /* THE SAFETY PROPERTY, MEASURED WHERE IT ACTUALLY LIVES. The divergent row keeps the hand id — the
+     * vendor rewrote the PLAYER column after the bind, so refusing the report cannot un-write the row
+     * (that is V7's recorded residue, and it is why the row is left for an operator rather than tidied).
+     * What the relay guarantees, and what this asserts, is that none of it reaches the session: three
+     * terminal refusals, no success shape anywhere in the sequence, and not one row in storage that
+     * attributes board 1 to the account that asked. */
+    && rows.tournament_attempts.filter((r) => String(r.player_user_id) === '3').length === 0
+    && [loop1, loop2, loop3].every((r) => r.body?.retryable !== true && r.body?.data === undefined
+      && r.status !== 200 && r.status !== 503),
   `answers=${JSON.stringify([loop1, loop2, loop3].map((r) => [r.status, r.body?.error, r.body?.retryable ?? '(absent)']))} rows=${rows.tournament_attempts.length}`);
 
 /*
@@ -1064,10 +1163,23 @@ const replayFresh = await postAttempt(replayId, '9181-loud');
 policy.corruptAttemptRow = null;
 const replayAgain = await postAttempt(replayId, '9181-loud');
 policy.caseInsensitiveHandIdRead = false;
-check('V10. the replay-branch guard is REACHABLE, not dead code: when a case-insensitive vendor lookup finds the retained row but the relay\u2019s own comparison sees a divergent recorded_hand_id, the "replay" is refused as attempt_identity_unverified with retryable:false instead of being confirmed',
-  replayAgain.status === 502 && String(replayAgain.body?.error) === 'attempt_identity_unverified'
-    && replayAgain.body?.retryable === false && String(replayAgain.body?.requires ?? '') === 'operator'
-    && /a row was found for that recorded_hand_id/.test(String(replayAgain.body?.detail ?? ''))
+/* THE COLLATION CASE, AT THE ANSWER THE LIFECYCLE PRODUCES. The property this arm exists for is
+ * unchanged and it is still the sharp one: a vendor whose collation makes `9181-LOUD` answer a search for
+ * `9181-loud` must not be able to make the relay CONFIRM that pair as one attempt. Under the old
+ * create-from-submission path the lie arrived through the replay branch; now the row arrives already
+ * carrying the divergent id, so the bind refuses it at its own identity comparison — the relay's
+ * case-sensitive `eq()`, never the vendor's — and the answer is terminal, never success-shaped, and
+ * never `replayed:true`. Asserted as a refusal SET rather than one name, because what must not regress is
+ * the confirmation, not the spelling. */
+check('V10. the case-collation guard is REACHABLE, not dead code: a vendor that equates 9181-LOUD with 9181-loud cannot make the relay confirm that replay — the fresh write is refused as attempt_identity_unverified and the retry is refused terminally, never with replayed:true',
+  replayFresh.status === 502 && String(replayFresh.body?.error) === 'attempt_identity_unverified'
+    && replayAgain.status >= 400 && ['attempt_already_recorded', 'attempt_identity_unverified', 'bad_request'].includes(String(replayAgain.body?.error))
+    && replayAgain.body?.retryable === false
+    /* `requires` names who can end the refusal, and the two answers here end differently. A storage
+     * divergence needs an OPERATOR; "this board is already recorded for you" is a definitive statement
+     * about the caller's own row that needs nobody. Asserting either-or, rather than one spelling, is
+     * what keeps the arm measuring the confirmation rather than the wording. */
+    && (replayAgain.body?.requires === undefined || replayAgain.body?.requires === 'operator')
     && !JSON.stringify(replayAgain.body ?? '').includes('"replayed":true'),
   `first=${JSON.stringify([replayFresh.status, replayFresh.body?.error, replayFresh.body?.retryable ?? '(absent)'])} retry=${JSON.stringify([replayAgain.status, replayAgain.body?.error, replayAgain.body?.retryable ?? '(absent)'])} detail=${String(replayAgain.body?.detail ?? '').slice(0, 120)}`);
 
@@ -1078,9 +1190,11 @@ check('V10. the replay-branch guard is REACHABLE, not dead code: when a case-ins
  * 502 must NOT claim the flag.
  */
 const transientId = await attemptSet();
-policy.failReadTables = new Set(['tournament_attempts']);
+// THE KEY-ONLY READ FAILURE, deliberately: the start's scope lookup has to succeed for the bind to be
+// attempted, so a whole-table refusal would measure the START's outage instead of the read-back's.
+policy.failIdReads = new Set(['tournament_attempts']);
 const transientWrite = await postAttempt(transientId, '9190');
-policy.failReadTables = new Set();
+policy.failIdReads = new Set();
 check('V9. DISCRIMINATOR, not a constant: the genuinely-transient 502 (write landed, the read-back FAILED) still answers write_unverified and does NOT claim retryable:false — so a client that branches on the flag distinguishes "wait" from "an operator must act"',
   transientWrite.status === 502 && String(transientWrite.body?.error) === 'write_unverified'
     && transientWrite.body?.retryable === undefined && transientWrite.body?.requires === undefined

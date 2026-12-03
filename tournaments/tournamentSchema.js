@@ -107,8 +107,86 @@ const OPTIONAL_COLUMNS = Object.freeze({
   // guess this relay hard-codes.
   tournaments: ['createdAt', 'updatedAt', 'description'],
   boards: ['tagsJson', 'createdAt'],
-  attempts: ['createdAt']
+  // The four SERVER-WRITTEN provenance roles. They are OPTIONAL at boot on purpose and REQUIRED at the
+  // attempt write (see PROVENANCE below): refusing to build the mount would take the admin import, the
+  // board list and the preview offline for a missing column that only the play path needs, while writing
+  // an attempt without them would assert an origin the row cannot record.
+  attempts: ['createdAt', 'provenanceSource', 'provenanceState', 'provenanceBoardFp', 'provenanceHand']
 });
+
+/*
+ * THE SERVER-AUTHORITATIVE ATTEMPT-ORIGIN CONTRACT (owner ruling U-2, 2026-12-03).
+ *
+ * WHAT THE LIFECYCLE IS. A tournament attempt is no longer a row created from a browser submission. It is
+ * a row the SERVER creates and writes for itself when it authorizes a play — `POST
+ * /tournaments/:id/boards/:n/start`, the route that already proves the session, reads the header row's
+ * publication state from storage and fetches the deal — and that the same session later BINDS to a
+ * recording by naming a hand id. Two server-observed moments, one row, and every identity byte is written
+ * by the relay from a value it derived:
+ *
+ *   `provenanceSource` HOW the row came to exist. `server_start` is the only value the relay writes: this
+ *       row was created by the authorized start route, not filed from a submission. `unverified` exists so
+ *       a row written before this change can be named rather than guessed at; the relay never writes it,
+ *       and a row carrying it is excluded from anything result-bearing (unknown provenance fails closed).
+ *   `provenanceState`  WHERE in the lifecycle the row is: `authorized` (started, not yet filed) or
+ *       `recorded` (bound to a hand id). Only `recorded` rows are an attempt in the standing sense, which
+ *       is what keeps a started-but-unplayed board out of the completion roster.
+ *   `provenanceBoardFp` The fingerprint of THE DEAL THE SERVER READ AT START, from the stored board row's
+ *       own bytes. This is what ties the attempt to a board identity the caller did not author: a row whose
+ *       fingerprint no longer matches the stored board's deal did not play the board it is filed against.
+ *   `provenanceHand`   The disposition of the browser-named recording: `verified` when the deployment's
+ *       injected read-only hand bridge resolved that hand to this session, `unverified` when no bridge is
+ *       configured or the bridge could not answer. It is a record of what the server checked, never a
+ *       restatement of what the client claimed.
+ *
+ * WHAT THIS IS NOT. It is not proof of where a hand id came from — that question needs a recorded-hand
+ * read, which the ruling explicitly rates as an ownership/consistency check and NOT as an origin proof.
+ * The origin proof is the start row: it exists, with its identity bytes, before any submission arrives,
+ * and no request body can create it. A submission can only complete a server-authorized start or be
+ * refused. See TOURNAMENT-ATTEMPT-PROVENANCE.md §3-§4.
+ *
+ * WHY THE VOCABULARIES ARE CLOSED AND FROZEN HERE. These four are data, so a gate can print them, the
+ * store can refuse to write a value outside them, and a deployment that stores something else fails the
+ * read-back guard instead of silently inventing a provenance class nobody ruled on.
+ */
+const PROVENANCE = Object.freeze({
+  schemaVersion: 1,
+  source: Object.freeze(['server_start', 'unverified']),
+  state: Object.freeze(['authorized', 'recorded']),
+  hand: Object.freeze(['verified', 'unverified']),
+  /** The roles `startAttempt`/`recordAttempt` must be able to write. Absent, those two refuse fail-closed. */
+  requiredAttemptRoles: Object.freeze(['provenanceSource', 'provenanceState', 'provenanceBoardFp', 'provenanceHand']),
+  /**
+   * The uniqueness the start lifecycle depends on, stated as data for the owner's migration. It is NOT
+   * added to `REQUIRED_UNIQUE_KEYS` because that object describes what the owner's 2026-11-22 schema
+   * verification already reported as created; this one is a NEW requirement of THIS change, it does not
+   * exist in the live table yet, and the relay cannot create it. Without it two concurrent starts for the
+   * same player and board insert two rows and the second silently wins the bind.
+   */
+  startUnique: Object.freeze({
+    fields: ['tournamentId', 'boardNumber', 'userId'],
+    composite: true,
+    table: AGREED_TABLE_ROLES.attempts,
+    purpose: 'one server-authorized start per player per board (the anti-race and anti-double-file constraint)'
+  }),
+  /**
+   * Second new storage fact this change needs: `recorded_hand_id` must stay NULLABLE while
+   * UNIQUE(recorded_hand_id) ignores NULL, because a row in `authorized` state has no recording yet.
+   * A vendor that stored the empty string instead would make the SECOND open start collide with the first
+   * on the existing unique, which is a false duplicate on two different boards.
+   */
+  handIdMustStayNullable: true
+});
+
+/**
+ * True only when the deployment named EVERY provenance role. The attempt lifecycle consults this rather
+ * than assuming, so an installation whose table lacks the columns answers a named 503 instead of writing
+ * a row that cannot say where it came from.
+ */
+function hasProvenanceColumns(schema) {
+  const attempts = schema?.columns?.attempts ?? {};
+  return PROVENANCE.requiredAttemptRoles.every((role) => Boolean(attempts[role]));
+}
 
 /**
  * The uniqueness the authorization model depends on, as DATA rather than as prose, so a gate can
@@ -369,6 +447,8 @@ module.exports = {
   REQUIRED_COLUMNS,
   OPTIONAL_COLUMNS,
   REQUIRED_UNIQUE_KEYS,
+  PROVENANCE,
+  hasProvenanceColumns,
   TOURNAMENT_VISIBILITIES,
   TOURNAMENT_STATUSES,
   readTournamentSchemaConfig,

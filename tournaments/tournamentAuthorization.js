@@ -167,14 +167,20 @@ const TOURNAMENT_STORE_METHOD_FOR = Object.freeze({
   publish: 'setStatus',
   unpublish: 'setStatus',
   deleteTournament: 'deleteTournament',
-  startBoard: 'getBoard',
+  /*
+   * THE PLAY ROUTE IS THE SERVER-SIDE START (owner ruling U-2, 2026-12-03). Two methods, in this order:
+   * `getBoard` to read and re-validate the stored deal, then `startAttempt` to WRITE the attempt row whose
+   * provenance the server derives from what it just proved — the session, the header row's published state,
+   * the board number and a fingerprint of the stored deal. That row is the origin evidence a later
+   * submission is bound to; `recordAttempt` can complete it and cannot create one.
+   */
+  startBoard: ['getBoard', 'startAttempt'],
   // PREVIEW READS THE SAME BOARD ROW THE PLAY ROUTE READS, AND NOTHING ELSE. This is the load-bearing
   // line of the isolation design: the store method the preview operation is allowed to call is a
-  // READ (`getBoard`), and `recordAttempt` — the only write that can create a standing, an
-  // eligibility fact or a library link — is not reachable from it. There is no preview-shaped write
-  // method, no preview flag passed into a write, and no branch inside a write that behaves
-  // differently for a previewer. The row does not exist, so nothing downstream can forget to filter
-  // it out.
+  // READ (`getBoard`), and `recordAttempt` — the write that files a result — is not reachable from it.
+  // `startAttempt` is the write that OPENS an attempt, and it is deliberately absent here too: a preview
+  // that left a durable authorized-start row behind would be a standing the DRAFT-preview commit (`2a6470c`)
+  // was written to make impossible, merely filed one step earlier. One method, a read, no row.
   previewBoard: 'getBoard',
   listAttempts: 'listAttempts',
   recordAttempt: 'recordAttempt',
@@ -980,6 +986,40 @@ const TOURNAMENT_STORE_ERROR_STATUS = Object.freeze({
   // valid body passed every rule, and what failed is the relay's ability to confirm what storage holds.
   // A 4xx here would tell the player their own play was invalid, which is a claim this code cannot make.
   attempt_identity_unverified: 502,
+  /* THE AUTHORIZED-START LIFECYCLE (owner ruling U-2, 2026-12-03). Six names, each a statement the relay
+   * can actually justify from a read it performed, and none of them a success-shaped fallback.
+   *
+   * `attempt_not_authorized` is 403 and not 404: the missing thing is this session's authorization to file
+   * the board, which is a fact about the caller's standing on a set they demonstrably can reach (they
+   * passed the play guard). Naming it 404 would imply the tournament or board is absent, which the route
+   * has already proved it is not.
+   *
+   * `recorded_hand_unverified` is 422 and is deliberately ONE answer for three situations — the hand does
+   * not exist, it exists and is not yours, and it is a row the configured read cannot attribute — because
+   * splitting them would hand this route an oracle over whether somebody else holds a recording with a
+   * given id. `retryable:false` is set in the payload: the recording will not become yours by waiting.
+   *
+   * `recorded_hand_scope_mismatch` is 422 for a recording the caller DOES own whose own board reference
+   * contradicts the authorized board. Reachable only for the caller's own rows, so it discloses nothing
+   * about anyone else's, which was the condition for splitting it at all.
+   *
+   * `attempt_already_recorded` is 409: the caller is authorized, the row exists, and its stored state
+   * conflicts with the request — the `duplicate_import` shape.
+   *
+   * `board_deal_changed` is 409 with `requires:'operator'`: an open start was authorized against a deal the
+   * set no longer holds. Filing it would attribute a play of one deal to another board's identity.
+   *
+   * `provenance_bridge_unavailable` and `provenance_storage_unconfigured` are 503s — the deployment has no
+   * way to record or check what a provenance claim needs. Like `description_unsupported` and
+   * `tournament_identity_column_unconfigured`, they name an owner-side gap rather than blaming the player. */
+  attempt_not_authorized: 403,
+  recorded_hand_unverified: 422,
+  recorded_hand_scope_mismatch: 422,
+  attempt_already_recorded: 409,
+  duplicate_attempt_start: 409,
+  board_deal_changed: 409,
+  provenance_bridge_unavailable: 503,
+  provenance_storage_unconfigured: 503,
   no_boards: 400, too_many_boards: 400, delete_requires_confirmation: 400,
   write_unverified: 502,
   // "The storage could not be read" is the only honest answer for a list read that came back as
@@ -1207,8 +1247,12 @@ function createTournamentRouter({ store = null, authenticate, limits = {}, colum
       return void res.status(decision.status).json(decision.body);
     }
 
-    const method = TOURNAMENT_STORE_METHOD_FOR[op];
-    if (!method || typeof store[method] !== 'function') {
+    // An operation may need MORE THAN ONE store method (the play route reads the board AND writes the
+    // authorized start). Every named method must exist or the route answers the same named 503; naming a
+    // list is what stops a half-implemented adapter reaching a write path that throws mid-request.
+    const methods = TOURNAMENT_STORE_METHOD_FOR[op];
+    const required = Array.isArray(methods) ? methods : [methods];
+    if (!required.length || required.some((method) => !method || typeof store[method] !== 'function')) {
       return void respondServiceUnavailable(res, 'The configured tournament store does not implement this operation; nothing was written.');
     }
 
@@ -1391,6 +1435,24 @@ function createTournamentRouter({ store = null, authenticate, limits = {}, colum
         if (!board) return { error: 'board_not_found', detail: `board ${boardNumber} is not in this tournament` };
         const checked = validateBoardSubmission([board], { maxBoards: bounds.maxBoards });
         if (!checked.ok) return { error: checked.reason, detail: checked.detail };
+        /* THE SERVER-SIDE START, WRITTEN BEFORE THE PLAYER IS ALLOWED TO PLAY, not when a result arrives.
+         * Everything this write takes is server-derived: `context.userId` from the validated session,
+         * `context.tournamentId` from the header row this route read, `boardNumber` from the path that had
+         * to resolve to a real board row, the deal fingerprint from that row's stored bytes. The only
+         * caller-supplied value is `original_seat`, which no rule reads.
+         *
+         * If the start cannot be written — no provenance columns, a divergent read-back, a stale deal — the
+         * play REFUSES rather than dealing a board whose consequence could not be attributed. A player who
+         * is told "unavailable" and then plays anyway produces exactly the unattributable row this change
+         * exists to eliminate, so the door is the write, not the promise. */
+        const start = await store.startAttempt({
+          tournamentId: context.tournamentId,
+          boardNumber,
+          originalSeat: value.originalSeat,
+          userId: context.userId,
+          board
+        });
+        if (start?.error) return start;
         return {
           tournament_id: context.tournamentId,
           board_number: board.board_number,
@@ -1400,7 +1462,12 @@ function createTournamentRouter({ store = null, authenticate, limits = {}, colum
           tags: board.tags ?? null,
           original_seat: value.originalSeat,
           visibility: context.row.visibility,
-          club_id: context.row.clubId === '' ? null : context.row.clubId
+          club_id: context.row.clubId === '' ? null : context.row.clubId,
+          // THE AUTHORIZATION, AS DATA. `attempt_id` is the server's own row id, and the attempt route
+          // completes it; a client cannot substitute a start it never received because the binding is
+          // looked up by (session, tournament, board), never by an id it sends.
+          attempt_id: start.id ?? null,
+          provenance: start.provenance ?? null
         };
       });
   });
@@ -1527,7 +1594,8 @@ function createTournamentRouter({ store = null, authenticate, limits = {}, colum
           boardNumber: value.boardNumber,
           recordedHandId: value.recordedHandId,
           originalSeat: value.originalSeat,
-          userId: context.userId
+          userId: context.userId,
+          board
         });
       });
   });
