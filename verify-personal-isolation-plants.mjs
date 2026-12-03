@@ -4,7 +4,8 @@
  * PERSONAL-LIBRARY ISOLATION — NEGATIVE-CONTROL PLANT RUNNER (AGENT D, h3)
  *
  * A green gate is only evidence if it can go red. `verify-personal-library-gateway.mjs` answers
- * 123/123, so every refusal it reports could in principle be an artifact of the mock. This runner
+ * 131/131 (123 before the §6.2 boundary arms 6t1–6t8), so every refusal it reports could in
+ * principle be an artifact of the mock. This runner
  * settles that by MUTATING THE SHIPPED SOURCE, re-running the SAME gate as a child process, and
  * requiring the NAMED arms to fail. Then it restores the original BYTES and proves restoration two
  * ways: the SHA-256 of every touched file must equal the pre-plant digest, and `git status` must be
@@ -158,6 +159,23 @@ const PLANTS = [
     mutant: `      void SOURCE_FILENAME_MAX; // plant P10: the D7 bound is gone, the field is stored however wide it is`,
     expect: ['6p'],
     why: 'arm 6p is the over-width import; without the bound the row is accepted, which is exactly the vendor-side truncation-or-refusal D7 was raised to prevent'
+  },
+  {
+    // §6.2 CLOSURE, the wire-format claim itself: restore the pre-fix toISOString() default at
+    // personalNcbStore.addPlay (T, milliseconds, Z; caller strings passed through unvalidated) and
+    // the boundary arms must go red — 6t2 the caller-instant conversion, 6t3 the idempotent
+    // read-back spelling, 6t4 the refusal of ambiguous spellings, 6t7 the whole-family sweep, 6t8
+    // the parse-by-both-spelling contract. 6r deliberately is NOT expected: under this mutant the
+    // route default still feeds the store a wire-form string and the mutant passes it through
+    // unchanged — the arm that owns the ROUTE-default spelling is the sweep's absence-of-T claim
+    // itself, and P11 proves the STORE boundary is load-bearing, which is the §6.2 assertion.
+    id: 'P11',
+    file: 'personal/personalNcbStore.js',
+    label: 'the addPlay playedAt site emits new Date().toISOString() again and skips the boundary (the pre-closure §6.2 defect)',
+    anchor: `    const playedAt = toPersonalVendorUtc(playedAtInput === '' ? new Date() : playedAtInput);`,
+    mutant: `    const playedAt = playedAtInput || new Date().toISOString();`,
+    expect: ['6t2', '6t3', '6t4', '6t7', '6t8'],
+    why: 'the closure is a wire-format claim; if addPlay can store T/Z/naive-passthrough again, 6t2/6t3/6t4/6t7/6t8 are precisely the arms that must say so (2k reddens too; the plant grades on the named five)'
   }
 ];
 

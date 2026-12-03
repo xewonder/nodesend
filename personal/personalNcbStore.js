@@ -21,12 +21,20 @@
  * `{ unavailable: true }` is a separate answer so the route can 503 rather than publish "you have no
  * collections" on a bad day at the vendor. That is the club store's rule, inherited verbatim.
  *
+ * THE §6.2 WIRE BOUNDARY: every instant written to the vendor — collections `created_at`/
+ * `updated_at`, boards `imported_at`, plays `played_at` including the relay-side default —
+ * goes through ONE serializer (`personal/personalTimestamp.js`, `toPersonalVendorUtc`) and lands
+ * as `YYYY-MM-DD HH:MM:SS` UTC: no `T`, no fractional seconds, no `Z`, the column documented UTC.
+ * An input that is not an unambiguous instant is REFUSED (`invalid_played_at`/`invalid_imported_at`),
+ * never coerced. Scope is personal/-family writes only; other families keep their own writers.
+ *
  * BATCH ATOMICITY: `addBoards` is the one multi-row write, and a half-imported collection is the
  * failure this feature must not have. Boards are written one at a time and ANY failure rolls back
  * exactly the rows this call created (their ids are known; no sweep of the owner's other rows). If a
  * rollback row cannot be removed either, the answer says so with the ids — it never reports success.
  */
 
+const { toPersonalVendorUtc, PERSONAL_VENDOR_UTC_DATETIME } = require('./personalTimestamp.js');
 const MAX_COLLECTIONS_PER_OWNER = 200;
 const MAX_BOARDS_PER_COLLECTION = 512;
 const MAX_PLAYS_PER_OWNER = 5000;
@@ -106,7 +114,7 @@ function createPersonalNcbStore({ client, schema }) {
     const count = await listCollections(ownerId);
     if (count?.unavailable) return { error: 'personal_storage_unavailable', detail: count.reason };
     if (count.length >= MAX_COLLECTIONS_PER_OWNER) return { error: 'quota_exceeded', detail: `${MAX_COLLECTIONS_PER_OWNER} collections is the per-owner ceiling` };
-    const stamp = new Date().toISOString();
+    const stamp = toPersonalVendorUtc(new Date());
     const row = {
       [CC.id]: id, [CC.name]: name,
       // One legal value, and the route never lets a caller choose: the CHECK in the proposed table
@@ -124,7 +132,7 @@ function createPersonalNcbStore({ client, schema }) {
     const existing = await getCollection(ownerId, collectionId);
     if (existing?.unavailable) return { error: 'personal_storage_unavailable', detail: existing.reason };
     if (!existing) return null;
-    const updated = await run(UPDATE(T.collections, eq(collectionId), { [CC.name]: name, [CC.updatedAt]: new Date().toISOString() }));
+    const updated = await run(UPDATE(T.collections, eq(collectionId), { [CC.name]: name, [CC.updatedAt]: toPersonalVendorUtc(new Date()) }));
     if (!updated.ok) return { error: 'personal_write_failed', detail: updated.detail };
     return { ...existing, [CC.name]: name };
   }
@@ -216,6 +224,11 @@ function createPersonalNcbStore({ client, schema }) {
     if (held?.unavailable) return { error: 'personal_storage_unavailable', detail: held.reason };
     const heldLabels = new Set(held.map((row) => eq(row[BC.boardNumber])));
     for (const board of boards) {
+      if (eq(board.imported_at) !== '' && toPersonalVendorUtc(board.imported_at) === null) {
+        // §6.2 boundary: an unparseable or ambiguous instant is refused BEFORE the first write, so a
+        // batch never half-imports around a timestamp the relay would have to guess.
+        return { error: 'invalid_imported_at', detail: `board "${eq(board.board_number)}" carries an imported_at this relay will not guess: expected "YYYY-MM-DD HH:MM:SS" (documented UTC) or an ISO-8601 instant with explicit zone` };
+      }
       if (heldLabels.has(eq(board.board_number))) {
         // Duplicate BEFORE any write: nothing half-imported exists, because nothing was written.
         return { error: 'duplicate_board_number', detail: `board "${eq(board.board_number)}" is already in this collection` };
@@ -238,7 +251,7 @@ function createPersonalNcbStore({ client, schema }) {
         [BC.dealFingerprint]: eq(board.deal_fingerprint),
         [BC.sourceJson]: board.source ? JSON.stringify(board.source) : null,
         [BC.sourceFilename]: eq(board.source?.filename ?? board.source_filename) || null,
-        [BC.importedAt]: eq(board.imported_at) || new Date().toISOString(),
+        [BC.importedAt]: eq(board.imported_at) !== '' ? toPersonalVendorUtc(board.imported_at) : toPersonalVendorUtc(new Date()),
         [OWNER]: eq(ownerId)
       };
       const created = await run(CREATE(T.boards, row));
@@ -303,12 +316,18 @@ function createPersonalNcbStore({ client, schema }) {
     if (board?.unavailable) return { error: 'personal_storage_unavailable', detail: board.reason };
     if (!board) return null; // the board is not the caller's — no ledger row for a stranger's deal
     const provenance = serverDerivedPlayProvenance(board);
+    // §6.2 boundary, the path the recordPlay comment used to name as OPEN: a caller-named instant and
+    // the relay default serialize through ONE helper to `YYYY-MM-DD HH:MM:SS` UTC; an ambiguous or
+    // invalid spelling answers an error the route turns into 400 — refused, never coerced.
+    const playedAtInput = eq(play.played_at);
+    const playedAt = toPersonalVendorUtc(playedAtInput === '' ? new Date() : playedAtInput);
+    if (playedAt === null) return { error: 'invalid_played_at', detail: 'played_at must name an unambiguous UTC instant: "YYYY-MM-DD HH:MM:SS" (documented UTC) or ISO-8601 with explicit zone' };
     const row = {
       [PC.id]: eq(play.id), [PC.boardId]: eq(play.board_id),
       [PC.collectionId]: eq(board[BC.collectionId]),
       [PC.recordedHandId]: provenance.recordedHandId,
       [PC.outcomeJson]: provenance.outcome === null || provenance.outcome === undefined ? null : JSON.stringify(provenance.outcome),
-      [PC.playedAt]: eq(play.played_at) || new Date().toISOString(),
+      [PC.playedAt]: playedAt,
       [OWNER]: eq(ownerId)
     };
     const created = await run(CREATE(T.plays, row));
@@ -324,6 +343,8 @@ function createPersonalNcbStore({ client, schema }) {
     if (found.refusal) return { unavailable: true, reason: found.refusal };
     return found.rows
       .filter((row) => eq(row[OWNER]) === eq(ownerId))
+      // Uniform-width `YYYY-MM-DD HH:MM:SS` (the §6.2 boundary) makes lexicographic order ==
+      // chronological order, newest first; no per-row Date parse enters the read path.
       .sort((a, b) => String(b[PC.playedAt]).localeCompare(String(a[PC.playedAt])));
   }
 
@@ -336,4 +357,4 @@ function createPersonalNcbStore({ client, schema }) {
   };
 }
 
-module.exports = { createPersonalNcbStore, MAX_COLLECTIONS_PER_OWNER, MAX_BOARDS_PER_COLLECTION };
+module.exports = { createPersonalNcbStore, MAX_COLLECTIONS_PER_OWNER, MAX_BOARDS_PER_COLLECTION, toPersonalVendorUtc, PERSONAL_VENDOR_UTC_DATETIME };

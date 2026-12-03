@@ -89,8 +89,8 @@ exists to prevent, and it is why the names live in one file.
 | `name` | VARCHAR(120) | NOT NULL | **CONFIRMED-in-code** | `NAME_MAX = 120` (`personalAuthorization.js:29`); also the delete-confirmation phrase, so it must be typeable and reproducible — no silent truncation allowed |
 | `visibility` | VARCHAR(16) | NOT NULL, default `'private'`, CHECK (`'private'`) | width **ASSERTED**, vocabulary **CONFIRMED-in-code** | The store writes only `'private'` (`personalNcbStore.js:112`); the route refuses a caller asking for anything else (`visibility` absent from the allow-list, `personalAuthorization.js:34-43`) |
 | `contract_version` | INT | NOT NULL, default 1 | **CONFIRMED-in-code** | `personalNcbStore.js:112` writes 1; the client pins `PERSONAL_LIBRARY_CONTRACT_VERSION` (`personalPbnStore.js:33`) |
-| `created_at` | DATETIME | NOT NULL | **CONFIRMED-in-code** (value), **ASSERTED** (type/format — see §6.1) | The list query sorts by it (`personalNcbStore.js:93`) |
-| `updated_at` | DATETIME | NOT NULL | as above | Rename audit (`personalNcbStore.js:125`) |
+| `created_at` | DATETIME | NOT NULL | value AND wire format **CONFIRMED-in-code** (§6.2 closed, `toPersonalVendorUtc`); column type **ASSERTED** | The list query sorts by it (`personalNcbStore.js:93`) |
+| `updated_at` | DATETIME | NOT NULL | as `created_at` (same boundary) | Rename audit (`personalNcbStore.js:125`) |
 
 **Keys and indexes**
 
@@ -121,7 +121,7 @@ exists to prevent, and it is why the names live in one file.
 | `deal_fingerprint` | VARCHAR(32) | NOT NULL | **CONFIRMED-in-code** | Route requires `^[A-Fa-f0-9]{8,32}$` (`personalAuthorization.js:260`) |
 | `source_json` | TEXT | NULL | **CONFIRMED-in-code** | Verbatim `[Event] [Round] [Dealer] [Auction] [Contract] [Declarer] [Result] [Scoring]` + raw deal. **Historical display only** — never read by an authorisation rule, never used to rebuild an auction |
 | `source_filename` | VARCHAR(255) | NULL | **ASSERTED — and currently unbounded in code** | A search field, not an identity. ⚠ §7 check D7: nothing today limits what the client puts here, so a long name either fails the insert or is truncated by the vendor. Bound it at the route before executing |
-| `imported_at` | DATETIME | NOT NULL | value **CONFIRMED-in-code**, type/format **ASSERTED** (§6.1) | Stable ordering within a collection |
+| `imported_at` | DATETIME | NOT NULL | value AND wire format **CONFIRMED-in-code** (§6.2 closed); type **ASSERTED** | Stable ordering within a collection |
 
 **Keys and indexes**
 
@@ -152,7 +152,7 @@ exists to prevent, and it is why the names live in one file.
 | `board_id` | VARCHAR(64) | NOT NULL; intent → `personal_boards(id)` | **CONFIRMED-in-code** | Which library board was played. Authorisation happens here: a ledger row can only be written against a board **the session owns**, read from storage (`personalNcbStore.js:276-279`) |
 | `collection_id` | VARCHAR(64) | NOT NULL | **CONFIRMED-in-code** | Taken from **the board's stored row**, never from the request (`personalNcbStore.js:279`), so the cascade needs no join |
 | `recorded_hand_id` | VARCHAR(64) | NULL; intent → `recorded_hands(id)` | **CONFIRMED-in-code** | **The pointer. The hand itself stays in `recorded_hands` and this table stores no deal** (measured: arms 2j/10k). Nullable because the game-deletion feature may remove the hand; the ledger must survive it and show "hand no longer kept" |
-| `played_at` | DATETIME | NOT NULL | value **CONFIRMED-in-code**, type/format **ASSERTED** (§6.1) | Newest-first listing (`personalNcbStore.js:291-299`) |
+| `played_at` | DATETIME | NOT NULL | value AND wire format **CONFIRMED-in-code** (§6.2 closed); type **ASSERTED** | Newest-first listing (`personalNcbStore.js:291-299`) |
 | `outcome_json` | TEXT | NULL | **CONFIRMED-in-code** (role), **ASSERTED** (type) | Display copy of contract/declarer/score; the authoritative record remains `recorded_hands` |
 
 **Keys and indexes**
@@ -232,15 +232,39 @@ previous defects.
   unique and the duplicate pre-check make safe. This is the compatibility limit, and it must be stated
   as such rather than glossed as "data carries over".
 
-### 6.2 DATETIME write format is an open, unmeasured item
+### 6.2 DATETIME write format — CLOSED at a single relay-side serialization boundary
 
-The store writes `new Date().toISOString()` (`personalNcbStore.js:107,125,239,282`) —
-`2026-12-01T09:00:00.000Z`, with a `T`, milliseconds and a `Z`. Whether this vendor's `DATETIME`
-accepts that spelling, silently truncates the fractional part, or rejects the row **has not been
-measured and may not be measured from this side**. Before execution, either confirm it with one
-throwaway insert in a test instance, or change the store to emit `YYYY-MM-DD HH:MM:SS` (a
-relay-side edit, no schema impact). Do not discover this in production: the same family of assumption
-already produced a known MySQL zero-date trap in this project.
+**Status: resolved in code; no live probe was needed or made.** The store no longer writes
+`new Date().toISOString()`. One helper — `personal/personalTimestamp.js`, `toPersonalVendorUtc` — is
+the SINGLE serialization boundary for every instant the personal family writes to the vendor:
+`personal_collections.created_at`/`updated_at`, `personal_boards.imported_at` (both the caller value
+and the relay default), and `personal_board_plays.played_at` including the relay-side `played_at`
+default. The emitted form is exactly `YYYY-MM-DD HH:MM:SS`, UTC — no `T`, no fractional seconds, no
+`Z` — which is the wire-format remedy this section named (a relay-side edit, no schema impact),
+taken instead of the throwaway-insert probe this cycle forbids and which the change renders moot:
+the vendor now receives only the spelling its `DATETIME` columns are documented to hold.
+
+An input that is not an unambiguous instant — a zone-less `T` spelling, an epoch-looking digit
+string, an out-of-range calendar field (`2026-13-45`, `25:61:61`, Feb 30) — is REFUSED with a named
+error (`invalid_played_at` / `invalid_imported_at`, HTTP 400), never coerced and never silently
+defaulted. Second-precision truncation of a VALID instant is the documented, deliberate loss at a
+`DATETIME` column without a fractional part. The zero-date trap this section cites stays out of
+reach: years below 1000 cannot pass the boundary.
+
+**Read-side consequence (the other half of the contract):** the column is DOCUMENTED UTC, so every
+reader must apply that convention — a naive `new Date("YYYY-MM-DD HH:MM:SS")` in JavaScript parses
+as LOCAL, and the frontend parse decision on both the device-local and the server-backed read path
+is the Greta-side half of this same cross-repo step. Lexicographic order on the stored form equals
+chronological order, which is what the store's newest-first listing relies on (no per-row Date parse
+in the read path).
+
+**Gate evidence (offline, executed):** `verify-personal-library-gateway.mjs` arms 6t1–6t8 — the
+exact regex `^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$` asserted on persisted rows, conversion of a
+zoned ISO input, idempotence on the read-back spelling, refusal of six invalid/ambiguous spellings
+with no row minted, batch-atomic refusal of an invalid `imported_at`, and a sweep over every
+timestamp column of every personal row. Non-vacuity: plant P11 in `verify-personal-isolation-plants`
+restores an old `toISOString()` site at `personalNcbStore.addPlay` and the boundary arms go red.
+Scope: personal/-family writes only; tournament/club/quota writers keep their own conventions.
 
 ---
 
