@@ -34,8 +34,9 @@
 // boundary: personal/personalTimestamp.js `toPersonalVendorUtc` serializes every personal-family
 // vendor write to `YYYY-MM-DD HH:MM:SS` UTC — no T, no fractional, no Z, the column documented
 // UTC — and ambiguous or invalid input is refused (invalid_played_at / invalid_imported_at), never
-// coerced. Arms 6t1–6t8 measure the wire claim; plant P11 restores an old toISOString() site and
-// must redden 6r/6t2/6t4/6t7.
+// coerced. Arms 6t1–6t8 measure the wire claim; plant P11 restores an old toISOString() site at
+// personalNcbStore.addPlay and must redden 6t2/6t3/6t4/6t7/6t8 (6r stays green under P11 because the
+// route default pre-serializes and the mutant passes wire-form through untouched).
 //
 //   node verify-personal-library-gateway.mjs
 import { createRequire } from 'node:module';
@@ -679,8 +680,8 @@ let playRowSeen = null;
   // Every instant the personal family writes to the vendor is `YYYY-MM-DD HH:MM:SS`, UTC: no `T`,
   // no fractional seconds, no `Z` (docs/PERSONAL-PBN-STORAGE-SCHEMA.md §6.2, closed relay-side).
   // Plant P11 (verify-personal-isolation-plants.mjs) restores an old toISOString() default at
-  // personalNcbStore.addPlay and MUST redden 6r/6t2/6t4/6t7 — these arms grade a wire claim, and an
-  // arm that cannot fail is not evidence.
+  // personalNcbStore.addPlay and MUST redden 6t2/6t3/6t4/6t7/6t8 — these arms grade a wire claim, and
+  // an arm that cannot fail is not evidence.
   const WIRE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
   const TS_COLUMNS = ['created_at', 'updated_at', 'imported_at', 'played_at'];
   const tColl = await call('POST', '/personal/collections', { body: { id: 'plc_wire', name: 'Wire subject' } });
