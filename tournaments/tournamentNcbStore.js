@@ -1101,7 +1101,7 @@ function createTournamentNcbStore({ client, schema, clubBridge, handBridge = nul
    * schema the store already refuses to write to.
    */
   function attemptProvenanceFields() {
-    const fields = ['tournamentId', 'boardNumber', 'userId'];
+    const fields = ['tournamentId', 'boardNumber', 'recordedHandId', 'userId'];
     if (PROVENANCE_ON) fields.push('provenanceSource', 'provenanceState', 'provenanceBoardFp');
     return fields;
   }
@@ -1293,6 +1293,9 @@ function createTournamentNcbStore({ client, schema, clubBridge, handBridge = nul
     }
     const divergence = attemptProvenanceDivergence(confirmed, {
       ...scope,
+      // The row this request created must hold NO recording: an authorized start that read back with a
+      // hand id attached is not a start, it is a filed attempt somebody opened from outside this relay.
+      recordedHandId: '',
       provenanceSource: 'server_start',
       provenanceState: 'authorized',
       provenanceBoardFp: dealFingerprint

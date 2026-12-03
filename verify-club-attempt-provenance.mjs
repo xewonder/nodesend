@@ -80,13 +80,43 @@ const store = {
   async readSuperAdmin() { return { isSuperAdmin: false, unknown: false }; },
   async getBoard({ tournamentId, boardNumber }) {
     if (String(boardNumber) !== '1') return null;
-    return String(tournamentId) === '77' || String(tournamentId) === '9' || String(tournamentId) === '66'
-      ? { id: `b-${tournamentId}`, tournamentId: String(tournamentId), boardNumber: '1', dealer: 'North', vulnerability: 'None', handsJson: '{}' }
-      : null;
+    if (!(String(tournamentId) === '77' || String(tournamentId) === '9' || String(tournamentId) === '66')) return null;
+    // THE SHAPED ROW, not the stored one. `store.getBoard` in the shipped relay returns the record the
+    // board validator consumes (`board_number`, `dealer`, `vulnerability`, `hands`), and the start route
+    // RE-VALIDATES that on the way out — so a rig handing back raw column names would make every start
+    // answer `invalid_board_record` and the H3 pair would measure a fixture defect instead of the door.
+    // The deck is generated because the validator requires four seats of thirteen distinct cards.
+    const suits = ['S', 'H', 'D', 'C'];
+    const ranks = ['A', 'K', 'Q', 'J', 'T', '9', '8', '7', '6', '5', '4', '3', '2'];
+    const deck = suits.flatMap((suit) => ranks.map((rank) => `${rank}${suit}`));
+    const hand = (index) => deck.slice(index * 13, index * 13 + 13);
+    return {
+      id: `b-${tournamentId}`, board_number: '1', dealer: 'North', vulnerability: 'None',
+      hands: { North: hand(0), East: hand(1), South: hand(2), West: hand(3) }, tags: null,
+      tournament_id: String(tournamentId), row_id: `b-${tournamentId}`
+    };
   },
   attempts: [],
+  // The authorized starts this rig has been given, keyed exactly the way production's store keys the
+  // row it writes: (tournament, board, session). The map is the RIG's copy of the durable row; in the
+  // shipped relay the durable thing IS the attempt row, created by `startAttempt` with its provenance
+  // columns filled from server-derived bytes.
+  starts: new Map(),
+  key({ tournamentId, boardNumber, userId }) { return `${tournamentId}|${boardNumber}|${userId}`; },
+  async startAttempt({ tournamentId, boardNumber, userId, originalSeat }) {
+    const key = this.key({ tournamentId, boardNumber, userId });
+    if (this.starts.has(key)) return { id: this.starts.get(key).id, replayed: true };
+    const row = { id: `s${this.starts.size + 1}`, tournament_id: String(tournamentId), board_number: String(boardNumber), user_id: userId, original_seat: originalSeat };
+    this.starts.set(key, row);
+    return row;
+  },
   async listAttempts() { return { attempts: [], total: 0 }; },
   async recordAttempt({ tournamentId, boardNumber, recordedHandId, originalSeat, userId }) {
+    // PRODUCTION'S RULE, MIRRORED: a submission may only complete a start the server wrote. This rig
+    // used to file a row straight from the body, which is the behaviour the H3 limitation recorded —
+    // and the reason it recorded it as a limitation rather than a design.
+    const start = this.starts.get(this.key({ tournamentId, boardNumber, userId }));
+    if (!start) return { error: 'attempt_not_authorized', detail: 'no server-authorized start', retryable: false };
     // production's durable property: UNIQUE(recorded_hand_id) replay branch.
     const seen = this.attempts.find((a) => a.recorded_hand_id === recordedHandId);
     if (seen) return { ...seen, replayed: true };
@@ -139,10 +169,32 @@ async function main() {
   // ACCEPTS: this is the documented limitation, asserted as a FACT so a future server-side
   // enforcement is noticed as a CHANGE when this arm reddens.
   const collide = await post('/tournaments/9/attempts', { board_number: '1', original_seat: 'North', recorded_hand_id: '902' });
-  check('H3. LIMITATION (measured, documented in ATTEMPT-PROVENANCE-CONTRACT.md §4): on an id+board COLLISION the relay cannot distinguish a club hand — the write is accepted server-side, so the client-side attemptLibrary gate is the operative door until the recorded-hand read lands', () => {
-    assert.ok(collide.status === 200 || collide.status === 201, `status=${collide.status}`);
-    assert.strictEqual(store.attempts.length, 1);
-    assert.strictEqual(store.attempts[0].tournament_id, '9');
+  /* H3, CLOSED AT THIS HEAD — the arm that used to pin the hole open.
+   * It read: "on an id+board COLLISION the relay cannot distinguish a club hand — the write is
+   * ACCEPTED server-side, so the client-side attemptLibrary gate is the operative door", and it was
+   * written to go RED the day the server-side door arrived. It went red. A submission can no longer
+   * create an attempt row at all: the row is created by the SERVER at the authorized start, from the
+   * session, the header row, the board row and a fingerprint of the stored deal, so a club hand named
+   * against a same-numbered tournament has nothing to complete and is refused by name. Note what this
+   * arm does and does not prove. It proves the ORIGIN door (no server start, no attempt). The
+   * recording's own ownership is a separate, narrower read — see U1/U2/U3a of
+   * `verify-attempt-origin.mjs` — and per owner ruling U-2 that read is an ownership check, never the
+   * origin proof. The client-side `attemptLibrary` guard is now belt-and-braces, not the door.
+   */
+  check('H3. CLOSED (was: LIMITATION, measured): on an id+board COLLISION the submission is refused attempt_not_authorized and NO row is written — an attempt exists only where the server authorized a start', () => {
+    assert.strictEqual(collide.status, 403, `status=${collide.status} body=${JSON.stringify(collide.body)}`);
+    assert.strictEqual(collide.body.error, 'attempt_not_authorized', JSON.stringify(collide.body));
+    assert.strictEqual(store.attempts.length, 0, JSON.stringify(store.attempts));
+    assert.strictEqual(store.starts.size, 0, 'a submission must not be able to open an authorization');
+  });
+  // THE DISCRIMINATOR, so H3 cannot pass on a dead write path: the SAME caller, the SAME colliding set,
+  // after the server authorized the play. A row appears, and it appears because of the start.
+  const started = await post('/tournaments/9/boards/1/start', { original_seat: 'North' });
+  const afterStart = await post('/tournaments/9/attempts', { board_number: '1', original_seat: 'North', recorded_hand_id: '902' });
+  check('H3b. CONTROL: once the server has authorized the start on the same colliding set, the same submission is accepted and one row exists — so the refusal above was the missing authorization, not a broken write path', () => {
+    assert.strictEqual(started.status, 200, JSON.stringify(started.body));
+    assert.strictEqual(afterStart.status, 200, JSON.stringify(afterStart.body));
+    assert.strictEqual(store.attempts.length, 1, JSON.stringify(store.attempts));
     assert.strictEqual(store.attempts[0].recorded_hand_id, '902');
   });
 
@@ -261,6 +313,10 @@ async function main() {
     '400:bad_request', '400:client_identity_refused', '400:invalid_board_number',
     '400:invalid_original_seat', '400:invalid_recorded_hand_id', '400:unknown_operation',
     '401:authentication_required', '403:owner_only', '403:not_tournament_owner',
+    // The authorized-start refusal. It is 403 and not 404 because the missing thing is this session's
+    // authorization on a set it demonstrably can reach — the route has already proved the tournament
+    // and the board exist, and a 404 would claim the opposite.
+    '403:attempt_not_authorized',
     '403:tournament_not_published', '404:tournament_not_found', '404:board_not_found'
   ];
   check('H10. closed set: every answer these probes produced is a published refusal pair (or the one accepted write) — a new name means a new oracle and reddens this arm', () => {
@@ -280,7 +336,9 @@ async function main() {
     assert.ok(seen.includes('403:tournament_not_published'), 'the status axis of the attempt door was never exercised (draft probe did not reach the guard)');
     assert.strictEqual(draftAttempt.status, 403, `draft attempt answer: ${JSON.stringify(draftAttempt)}`);
     assert.strictEqual(draftAttempt.body.error, 'tournament_not_published', JSON.stringify(draftAttempt.body));
-    assert.strictEqual(store.attempts.length, 1, 'the draft refusal must write nothing — a second row means the guard is gone, not renamed');
+    // One row, and it is H3b's: the attempt the SERVER authorized. The draft refusal below must not
+    // add to it — a second row means the publication guard is gone, not renamed.
+    assert.strictEqual(store.attempts.length, 1, `the draft refusal must write nothing (rows: ${JSON.stringify(store.attempts.map((r) => r.recorded_hand_id))})`);
   });
 
   server.close();

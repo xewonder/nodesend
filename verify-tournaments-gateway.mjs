@@ -110,6 +110,11 @@ const MAIN_TOURNAMENT_SCHEMA = {
     attempts: {
       id: 'id', tournamentId: 'tournament_id', boardNumber: 'board_number',
       recordedHandId: 'recorded_hand_id', originalSeat: 'original_seat', userId: 'player_user_id',
+      // The four SERVER-WRITTEN provenance roles. The attempt lifecycle refuses to run without them
+      // (`provenance_storage_unconfigured`), so a fixture that omits them measures a schema outage
+      // instead of the authorization rules this gate exists to cover.
+      provenanceSource: 'provenance_source', provenanceState: 'provenance_state',
+      provenanceBoardFp: 'provenance_board_fp', provenanceHand: 'provenance_hand',
       createdAt: 'created_at'
     }
   }
@@ -210,9 +215,15 @@ const REGISTRY = {
     uniques: [{ fields: ['tournament_id', 'board_number'], name: 'tournament_id_board_number', composite: true }]
   },
   tournament_attempts: {
-    columns: ['id', 'tournament_id', 'board_number', 'recorded_hand_id', 'original_seat', 'player_user_id', 'created_at'],
+    columns: ['id', 'tournament_id', 'board_number', 'recorded_hand_id', 'original_seat', 'player_user_id', 'created_at',
+      'provenance_source', 'provenance_state', 'provenance_board_fp', 'provenance_hand'],
     rows: [],
-    uniques: [{ fields: ['recorded_hand_id'], name: 'recorded_hand_id', ignoreNull: true }]
+    // TWO uniques, both modelled the way the vendor enforces them: `ignoreNull` is the property an
+    // authorized start depends on (the row exists before any recording is named, so its hand id is
+    // NULL and two NULLs must not collide), and the composite pair is the NEW requirement of this
+    // change — one server-authorized start per player per board.
+    uniques: [{ fields: ['recorded_hand_id'], name: 'recorded_hand_id', ignoreNull: true },
+      { fields: ['tournament_id', 'board_number', 'player_user_id'], name: 'tournament_id_board_number_player', composite: true, ignoreNull: true }]
   },
 
   // The ALTERNATELY SPELLED tables, for 2k: a mount configured with different column and table names must
@@ -286,6 +297,27 @@ REGISTRY.tournament_attempts.rows.push(
   // One row under a PRIVATE set, so the delete arm has to remove attempt rows or be caught not doing it.
   { id: 'a3', tournament_id: 'p3', board_number: '1', recorded_hand_id: 'rh-3-p3', original_seat: 'East', player_user_id: '3' }
 );
+
+/*
+ * SEEDED ROWS ARE STAMPED, NOT EXEMPTED (h11-prov).
+ * The roster counts an attempt only when storage says a server-authorized start wrote it, so a fixture
+ * row that stands in for a FILED attempt has to carry the bytes a filed attempt carries. Leaving them
+ * off would not preserve the old behaviour — it would put every seeded row in the `unverified_rows`
+ * bucket and make the aggregation arms measure an empty set, which is a fixture bug pretending to be
+ * a rule. The stamp uses the lifecycle's own vocabulary; the fingerprint is a fixture label rather
+ * than a real deal digest because no arm in THIS file reads its value, and
+ * `verify-attempt-origin.mjs` is the gate that measures the digest itself.
+ */
+function stampAttemptRows() {
+  for (const row of REGISTRY.tournament_attempts.rows) {
+    if (!row || row.provenance_source) continue;
+    row.provenance_source = 'server_start';
+    row.provenance_state = 'recorded';
+    row.provenance_board_fp = `fixture-deal-${row.board_number}`;
+    row.provenance_hand = 'unverified';
+  }
+}
+stampAttemptRows();
 
 // ── the mock NCB ────────────────────────────────────────────────────────────
 const realFetch = globalThis.fetch;
@@ -493,6 +525,7 @@ function resetTournamentTables() {
     { id: 'a2', tournament_id: 'pubp', board_number: '1', recorded_hand_id: 'rh-4-1', original_seat: 'North', player_user_id: '4' },
     { id: 'a3', tournament_id: 'p3', board_number: '1', recorded_hand_id: 'rh-3-p3', original_seat: 'East', player_user_id: '3' }
   );
+  stampAttemptRows();
   mock.failBoardCreate = null;
   mock.refuseRead = null;
   mock.ignoreFilters = null;
@@ -1305,7 +1338,9 @@ const TOURNAMENT_COLUMNS = MAIN_TOURNAMENT_SCHEMA.columns;
 const RIG_UNIQUES = {
   tournaments: [{ fields: [TOURNAMENT_COLUMNS.tournaments.dedupeKey], name: 'dedupe_key', ignoreNull: true }],
   tournament_boards: [{ fields: [TOURNAMENT_COLUMNS.boards.tournamentId, TOURNAMENT_COLUMNS.boards.boardNumber], name: 'tournament_id_board_number', composite: true }],
-  tournament_attempts: [{ fields: [TOURNAMENT_COLUMNS.attempts.recordedHandId], name: 'recorded_hand_id', ignoreNull: true }]
+  tournament_attempts: [{ fields: [TOURNAMENT_COLUMNS.attempts.recordedHandId], name: 'recorded_hand_id', ignoreNull: true },
+    { fields: [TOURNAMENT_COLUMNS.attempts.tournamentId, TOURNAMENT_COLUMNS.attempts.boardNumber, TOURNAMENT_COLUMNS.attempts.userId],
+      name: 'tournament_id_board_number_player', composite: true, ignoreNull: true }]
 };
 function emptyRows() {
   return {
@@ -1584,6 +1619,12 @@ const allFourDeals = new Set(boardsOf('c10p').map((row) => row.dealer));
 check('9c. the seeded set spans dealers, so 9a could not have passed on a constant',
   allFourDeals.size >= 2, [...allFourDeals].join(','));
 
+/* THE SERVER-SIDE START, FIRST. Under the authorized-start lifecycle an attempt row is created by
+ * the play route from bytes the server derived, and a submission can only complete it — so every arm
+ * below that expects a FILED attempt has to start the board first. An arm that expects a REFUSAL
+ * deliberately does not, which is what makes `attempt_not_authorized` observable here rather than
+ * assumed: 9i, 9j and 9k all submit without a start and are refused for their own named reasons. */
+await call('POST', '/tournaments/pubp/boards/2/start', { token: 'tok-member10', body: { original_seat: 'South' } });
 const mineAttempt = await call('POST', '/tournaments/pubp/attempts', {
   token: 'tok-member10', body: { board_number: '2', original_seat: 'South', recorded_hand_id: 'rh-new-3' }
 });
@@ -1603,7 +1644,7 @@ check('9d2. the attempt row keeps the application player out of NCB\'s user_id s
   !!attemptRow && attemptRow.user_id === CLUB_ACCOUNT_ID
     && String(attemptRow[TOURNAMENT_COLUMNS.attempts.userId]) === '3'
     && attemptRow.user_id !== attemptRow[TOURNAMENT_COLUMNS.attempts.userId],
-  JSON.stringify(attemptRow).slice(0, 160));
+  JSON.stringify(attemptRow ?? null).slice(0, 160));
 check('9d3. no store call ever sent NCB\'s ownership column in a body, so the stamp is the vendor\'s and not ours',
   mock.ownershipWrites.length === 0, JSON.stringify(mock.ownershipWrites.slice(0, 3)));
 const myAttempts = await call('GET', '/tournaments/pubp/attempts', { token: 'tok-member10' });
@@ -1629,6 +1670,10 @@ check('9g. replaying the same attempt is idempotent, not a second row and not a 
   attemptReplay.status === 200 && attemptReplay.body?.data?.replayed === true
     && rowsOf('tournament_attempts').filter((row) => row.recorded_hand_id === 'rh-new-3').length === 1,
   `${attemptReplay.status} ${attemptReplay.text.slice(0, 160)}`);
+// The hand-theft case needs its OWN authorized start, so the refusal that arrives is the unique on
+// the recording — "that hand is already filed elsewhere" — rather than the missing-start refusal.
+// Both are correct answers; this arm is about the first one, so the rig has to reach it.
+await call('POST', '/tournaments/c11p/boards/1/start', { token: 'tok-member11', body: { original_seat: 'North' } });
 const handStolen = await call('POST', '/tournaments/c11p/attempts', {
   token: 'tok-member11', body: { board_number: '1', original_seat: 'North', recorded_hand_id: 'rh-new-3' }
 });
@@ -2038,7 +2083,19 @@ const NODE_ONLY_REASONS = Object.freeze(['tournament_read_unreadable', 'tourname
   // session was authorized to write. Same class as the two above: a storage-confirmation failure the
   // caller cannot cause and cannot fix, so it rides the generic unavailable copy rather than a new
   // translation. It is NOT a caller error, which is why it is not 4xx and not in the client's switch.
-  'attempt_identity_unverified']);
+  'attempt_identity_unverified',
+  /* THE SERVER-AUTHORIZED ATTEMPT LIFECYCLE (owner ruling U-2, 2026-12-03). Eight names the store can
+   * answer with, registered in the NodeSend-only set for the same reason as the one above: they are
+   * server states and lifecycle dispositions, not browser-translatable copy — Greta has no string for
+   * any of them yet, and publishing a name the client does not handle would claim a copy that does
+   * not exist. `recorded_hand_unverified` is deliberately ONE name for absent, foreign and
+   * unattributable, so the attempt route gains no existence oracle over other people's recordings;
+   * `recorded_hand_scope_mismatch` is separable only because it can be reached solely for the
+   * caller's OWN recording. Arm 12g is what fails if one of these is emitted and unregistered. */
+  'provenance_storage_unconfigured', 'provenance_bridge_unavailable',
+  'recorded_hand_unverified', 'recorded_hand_scope_mismatch',
+  'attempt_not_authorized', 'attempt_already_recorded', 'duplicate_attempt_start',
+  'board_deal_changed']);
 const contractReasons = contract ? contract.TOURNAMENT_GATEWAY_REASONS : [];
 // Server-answerable names, minus the ones that describe a backend state no caller caused.
 const statusReasonNames = Object.keys(tournamentStoreErrorStatus);
@@ -2245,6 +2302,7 @@ check('12i2. this gate opens nothing outside its own repository — the contract
   // is the arm following the rule, not a rule loosened to keep an arm green: the write being tested is
   // identical in every other respect.
   const publishForAttribution = await call('POST', `/tournaments/${bId}/publish`, { token: 'tok-member11', body: {} });
+  await call('POST', `/tournaments/${bId}/boards/1/start`, { token: 'tok-member11', body: { original_seat: 'North' } });
   const recorded = await call('POST', `/tournaments/${bId}/attempts`, { token: 'tok-member11',
     body: { board_number: '1', original_seat: 'North', recorded_hand_id: 'rh-12l-4' } });
   const attemptRow = rowsOf('tournament_attempts').find((row) => String(row.recorded_hand_id) === 'rh-12l-4');
@@ -2633,6 +2691,14 @@ check('16k3. the owning club\u2019s admin reads the club set\u2019s roster, empt
   clubAdminRoster.status === 200 && Array.isArray(clubAdminRoster.body?.data?.participants)
     && clubAdminRoster.body.data.participants.length === 0 && clubAdminRoster.body.data.total_players === 0,
   `${clubAdminRoster.status} ${clubAdminRoster.text.slice(0, 160)}`);
+/* A CLEAN SLATE FOR THIS ONE PAIR OF COORDINATES. An earlier arm may have left this account's row on
+ * pubp board 2 behind (the lifecycle keeps one row per player per board, and a filed row is
+ * deliberately not re-opened), so the arm removes its OWN fixture row first and then plays the board
+ * the way the relay requires: start, then file. Deleting a fixture row here is a rig operation on a
+ * mock array, not a product behaviour — the product path never deletes a row it cannot attribute. */
+REGISTRY.tournament_attempts.rows = REGISTRY.tournament_attempts.rows.filter((row) => !(String(row.tournament_id) === 'pubp'
+  && String(row.board_number) === '2' && String(row.player_user_id) === '3'));
+await call('POST', '/tournaments/pubp/boards/2/start', { token: 'tok-member10', body: { original_seat: 'South' } });
 const secondBoard = await call('POST', '/tournaments/pubp/attempts', { token: 'tok-member10',
   body: { board_number: '2', original_seat: 'South', recorded_hand_id: 'rh-16j-2' } });
 const rosterAfter = await call('GET', '/tournaments/pubp/participants', { token: SUPER_TOKEN });
@@ -2643,9 +2709,29 @@ check('16l. a second distinct board moves that player to 100% and to rank 1 — 
     && afterRows[0].boards_completed === 2 && afterRows[0].completion_pct === 100
     && afterRows[1].user_id === '4' && afterRows[1].boards_completed === 1,
   JSON.stringify(afterRows).slice(0, 240));
-check('16m. replays of ONE board count in `attempts` but not twice in `boards_completed` (completion is distinct boards)',
-  rosterAfter.body.data.attempt_rows === 3, `${rosterAfter.body.data.attempt_rows}`);
+/* 16m, RE-CUT FOR THE LIFECYCLE — and the re-cut is the point of writing it down.
+ * This arm used to obtain its second row by filing the same board twice, which the authorized-start
+ * rule no longer permits: one board holds one row per account, so the second submission is refused
+ * rather than appended (`verify-attempt-origin.mjs` U8b/U8c measure that refusal). The property the
+ * arm guards is NOT about how the row arrived, though — it is that the roster aggregates DISTINCT
+ * BOARDS rather than counting rows, so a storage state holding two rows for one player and one board
+ * (a pre-migration pair, an operator insert) must not buy a second completed board. The rig therefore
+ * plants the pair directly instead of asking the route to produce it, and asserts both halves: the
+ * row count moves, the completion count does not. */
+rowsOf('tournament_attempts').push({ id: 'a-16m-dup', tournament_id: 'pubp', board_number: '1',
+  recorded_hand_id: 'rh-16m-dup', original_seat: 'South', player_user_id: '3' });
+stampAttemptRows();
+const rosterDup = await call('GET', '/tournaments/pubp/participants', { token: SUPER_TOKEN });
+const dupEntry = (rosterDup.body?.data?.participants ?? []).find((row) => String(row.user_id) === '3') ?? {};
+check('16m. two rows for ONE board on one account move `attempts` and do NOT move `boards_completed` (completion is distinct boards, and a duplicated row buys nothing)',
+  rosterDup.status === 200 && rosterDup.body.data.attempt_rows === 4
+    && dupEntry.attempts === 3 && dupEntry.boards_completed === 2 && dupEntry.completion_pct === 100,
+  JSON.stringify({ rows: rosterDup.body?.data?.attempt_rows, dupEntry }));
 rowsOf('tournament_attempts').push({ id: 'a-orphan', tournament_id: 'pubp', board_number: '2', recorded_hand_id: 'rh-orphan', original_seat: 'North', player_user_id: '' });
+// The orphan row is stamped like any other seeded row: arm 16n is about an EMPTY PLAYER COLUMN being
+// counted as unattributed, and that property is only observable if the row is otherwise a filed,
+// attributable-provenance attempt. Stamping it keeps the arm measuring the axis it names.
+stampAttemptRows();
 const rosterOrphan = await call('GET', '/tournaments/pubp/participants', { token: SUPER_TOKEN });
 check('16n. a row with an empty player column is counted as UNATTRIBUTED, never as a person and never silently dropped',
   rosterOrphan.status === 200 && rosterOrphan.body?.data?.unattributed === 1
@@ -2823,6 +2909,9 @@ check('17h. NEGATIVE CONTROL for 17e/17f: the SAME caller filing a real attempt 
     && rowsOf('tournament_attempts').length === attemptsBefore,
   `draft-attempt=${liveAttempt.status}/${liveAttempt.body?.error}`);
 rowsOf('tournaments').find((row) => row.id === 'c10e').status = 'published';
+// The published-equivalent control writes a real attempt, so it starts its own board first; the
+// refusal arm above (17h) deliberately does NOT, which is what keeps the status-axis refusal live.
+await call('POST', '/tournaments/c10e/boards/2/start', { token: 'tok-admin10', body: { original_seat: 'North' } });
 const liveAttempt2 = await call('POST', '/tournaments/c10e/attempts', {
   token: 'tok-admin10', body: { board_number: '2', original_seat: 'North', recorded_hand_id: 'rh-real-2' }
 });
@@ -2972,6 +3061,7 @@ check('17o3. and on a private draft by its own owner, so no branch of the access
     && !rowsOf('tournament_attempts').some((row) => row.recorded_hand_id === 'rh-close-3'),
   `${ownerPrivateDraftAttempt.status}/${ownerPrivateDraftAttempt.body?.error}`);
 // The published path must still WORK, or 17o would be measuring a dead route.
+await call('POST', '/tournaments/pubp/boards/2/start', { token: 'tok-member10', body: { original_seat: 'South' } });
 const publishedStillWorks = await call('POST', '/tournaments/pubp/attempts', {
   token: 'tok-member10', body: { board_number: '2', original_seat: 'South', recorded_hand_id: 'rh-open-1' }
 });
@@ -2985,6 +3075,7 @@ const afterPublishPreview = await call('POST', '/tournaments/c10d/preview/boards
 check('17p. the draft/publish axis is LIVE on the preview route too: publishing the same set flips preview from granted to preview_requires_draft',
   afterPublishPreview.status === 409 && afterPublishPreview.body?.error === 'preview_requires_draft',
   `${afterPublishPreview.status}/${afterPublishPreview.body?.error}`);
+await call('POST', '/tournaments/c10d/boards/1/start', { token: 'tok-admin10', body: { original_seat: 'North' } });
 const afterPublishAttempt = await call('POST', '/tournaments/c10d/attempts', {
   token: 'tok-admin10', body: { board_number: '1', original_seat: 'North', recorded_hand_id: 'rh-flip-1' }
 });
