@@ -57,9 +57,13 @@ const { createTournamentRouter, TOURNAMENT_ROUTES } = require('./tournamentAutho
  *   (`clubMount.account`). Preferred when supplied: one client means one sign-in pool, one session and one
  *   place a cooldown lives. Absent, this mount builds its own from the same credential names.
  * @param {Function} [options.fetchImpl] injected for tests
+ * @param {object} [options.handBridge] OPTIONAL `{ resolveHand({ handId, userId }) }` — the narrow
+ *   read-only recorded-hand check described at the store construction below. Not supplied by default, and
+ *   never a write path: it exists so the relay can say what it verified about a recording, not so a
+ *   tournament route can read hand content, scores or anybody else's rows.
  * @param {object} [options.limits]
  */
-function buildTournamentMount({ env = process.env, authenticate, clubAccount = null, fetchImpl, limits = {} } = {}) {
+function buildTournamentMount({ env = process.env, authenticate, clubAccount = null, fetchImpl, limits = {}, handBridge = null } = {}) {
   if (typeof authenticate !== 'function') {
     throw new TypeError('buildTournamentMount needs the relay session authenticator');
   }
@@ -106,7 +110,17 @@ function buildTournamentMount({ env = process.env, authenticate, clubAccount = n
         getMembership: (userId) => clubStore.getMembership(userId),
         clubStatus: (clubId) => clubStore.clubStatus(clubId),
         isSystemAdmin: (userId) => clubStore.isSystemAdmin(userId)
-      }
+      },
+      /* THE RECORDED-HAND READ BRIDGE, if the deployment wired one. OPTIONAL by decision, not by
+       * oversight: the server-authorized start is what establishes an attempt's ORIGIN, and this read only
+       * checks the OWNERSHIP and board-reference CONSISTENCY of the recording an attempt points at (owner
+       * ruling U-2 says so in exactly those terms). Absent, an attempt records `provenance_hand:'unverified'`
+       * — the relay states that it did not check, instead of asserting a check it could not run.
+       *
+       * It is injected, so `tournaments/` still names no foreign table: whoever builds the function decides
+       * what a recorded hand is and where it lives, exactly as `clubStore` decides what a membership is.
+       * One membership rule, one hand-ownership rule, both owned outside this directory. */
+      ...(handBridge ? { handBridge } : {})
     });
     store.__clubStore = clubStore;
   } catch (error) {
@@ -137,7 +151,13 @@ function buildTournamentMount({ env = process.env, authenticate, clubAccount = n
           routes: TOURNAMENT_ROUTES.length,
           // Where the club and super-admin facts come from. A constant string, printed so an operator can
           // see that this feature has no second membership path to configure.
-          membershipBridge: builtStore ? 'club-store' : null
+          membershipBridge: builtStore ? 'club-store' : null,
+          // Whether the recording-relationship check is wired. A constant string, printed for the same
+          // reason `membershipBridge` is: an operator must be able to see that origin provenance is
+          // recorded while ownership of the named recording is NOT being checked, rather than having to
+          // discover it from a row that says `provenance_hand:'unverified'`. No table name, no grant, no
+          // credential — the state, not the data.
+          handBridge: builtStore ? (handBridge ? 'injected-read-only' : 'none') : null
         };
       }
     };
