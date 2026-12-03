@@ -21,6 +21,12 @@ play is hand id H"*. Two separate things can be wrong:
 |---|---|---|
 | **Q-A.** Does the row storage holds actually say *this* session played *this* board of *this* set under *H*? | the relay, using the session + the rows it read | **CLOSED** (§2) |
 | **Q-B.** Is `H` a hand that ever came from a tournament board, rather than from a club play or nowhere? | only a `recorded_hands` read, or a server-stamped source column | **OPEN** (§3) |
+| **Q-C.** Was *this attempt* authorized by the server, or merely submitted by a browser? | the server, from its own start row | **CLOSED at `6c0f81e`** (§7) |
+
+Q-B stays open in the form §3 states it, and this file does not pretend otherwise. What changed at this head
+is that **Q-B is no longer the only provenance question, and no longer the one an attempt has to answer
+alone**: the attempt's origin is now a fact the server wrote before the submission existed (§7), which is the
+thing owner ruling U-2 asked for. Q-B's read remains an ownership check, never an origin proof.
 
 Q-A is the one this repository can answer today, and until this change it was not answered at all.
 
@@ -179,6 +185,77 @@ When Greta handles it, the branch should key on **`retryable === false` / `requi
 on the status number, and must say *"this attempt is not confirmed"* — never *"saved"* — because the relay
 could not confirm what storage holds. A `400 bad_request` naming the retained row is the same event
 reached by retry; it should render identically.
+
+The six lifecycle names added at `6c0f81e` join it in `NODE_ONLY_REASONS` for the same reason and with the
+same consequence: the player sees generic copy until Greta branches on them. Two are worth calling out for
+the branch design, because they look like player errors and are not waits: `attempt_not_authorized` (403)
+means *play the board through the start route first*, and `recorded_hand_unverified` (422) means *that
+recording is not yours to file* — deliberately one answer for "no such hand", "not your hand" and
+"unreadable", so the route gains no oracle over other people's recordings.
+
+## 7. Q-C — closed at `6c0f81e`: the attempt's origin is now a server-written fact
+
+**Owner ruling U-2 (binding, 2026-12-03).** Provenance must establish the authenticated player, the
+authorized tournament and board, the original seat, the board/deal identity, the **authorized attempt
+origin**, the current publication/eligibility state and the attempt↔recording relationship; a narrow
+recorded-hand read may verify ownership or consistency but **is not proof of origin**, and stamping a
+source column onto a browser-submitted attempt is **not sufficient alone**. Durable server-written
+provenance must derive from an **authorized server-side start/attempt lifecycle**. §4's two options were
+therefore both insufficient as stated, and neither is what shipped.
+
+**What ships.** The play route is the lifecycle's first half, and it already held every fact needed:
+`POST /tournaments/:id/boards/:n/start` proves the session, reads the header row from storage, requires
+`status = 'published'` on the play guard, fetches the board row and re-validates the stored deal. It now
+**writes the attempt row at that moment**, with four server-only columns
+(`provenance_source = 'server_start'`, `provenance_state = 'authorized'`,
+`provenance_board_fp` = SHA-256 of the canonical stored deal, `provenance_hand = 'unverified'`) and
+`recorded_hand_id` **NULL**. The second half is the submission: `POST …/attempts` may only **complete** that
+row. It cannot create one.
+
+The consequences, each an executed arm in `verify-attempt-origin.mjs` (28 arms) and each shown falsifiable by
+a byte-restored guard removal in `attempt-origin-plants.mjs` (12/12 conclusive):
+
+| Refusal | Name | Arm |
+|---|---|---|
+| Submission with no server start behind it | `attempt_not_authorized` 403 | U5a |
+| Bogus recording id (bridge resolves nothing) | `recorded_hand_unverified` 422 | U1 |
+| Another account's recording — byte-identical to the above, so no oracle | `recorded_hand_unverified` 422 | U2 |
+| Club/tournament **numeric-id collision**, both directions | `recorded_hand_scope_mismatch` 422 / play refusal | U3a, U3b, U3c |
+| Personal-library or ordinary random game filed as a tournament attempt | `recorded_hand_scope_mismatch` 422 | U4 |
+| Unknown provenance (no columns, unattributable row, contradictory state) | `provenance_storage_unconfigured` 503 / `attempt_identity_unverified` 502 | U6a, U6b, U6c |
+| DRAFT preview submitted as an official attempt | `tournament_not_published` 403, and a preview writes **no row at all** | U7, U7b |
+| Duplicate / concurrent submissions against attempt identity | reuse, replay, `attempt_already_recorded` 409, conflict refusal 502 | U8a–U8e |
+
+Two properties worth stating plainly, because they are the reason the design is narrow rather than merely
+new. **(1) The request surface did not grow.** The attempt body is still exactly `board_number`,
+`original_seat`, `recorded_hand_id` and the start body is still `original_seat`; a caller naming
+`provenance_source` is refused `client_identity_refused` (U12b). Provenance is therefore not a field the
+browser can choose, and no second authorization or membership rule was introduced: `AGREED_TABLE_ROLES`
+is still a frozen three with a fourth role refused at boot (U14), the recorded-hand read is an *injected*
+function so `tournaments/` still names no foreign table, and `ncb/gateway.js` is untouched — there are no
+new gateway privileges, because NCB has none to grant here. **(2) It fails closed, loudly, and per door.**
+A deployment without the provenance columns cannot record an origin, so the play and attempt routes answer
+a named 503 and write nothing, while import/list/boards/publish/preview/roster keep working (U6a). The DDL
+is the unlock and it is the owner's to execute
+(`reports/h11-prov/TOURNAMENT-PROVENANCE-SCHEMA-FINAL.md`); **`tournament_attempts` holds zero live rows**,
+so there is nothing to grandfather and the §4-item-2 legacy exception never has to be written.
+
+**What is still not claimed.** The recording's own truth is bounded by §3's asymmetry — `recorded_hands`
+is a client-authored table on the generic relay, so a read of it can show who *owns* a hand and what board
+it *references*, never what happened at a table. Where no bridge is wired the row says
+`provenance_hand='unverified'` and origin is still proven by the start (U11); where one is wired, a
+recording whose reference is absent or contradicts the authorized board is refused (U3a, U4) — which means
+**configuring the bridge commits the deployment to requiring a resolvable board reference**, stated in
+`recordAttempt` rather than discovered in production. §2.2's read-back guard, §2.4's terminal-retry
+measurement and §3's H3 residue all survive unchanged in kind, but H3 and A13 — the two arms that recorded
+the collision and the invented hand id as **accepted** — are now executed refusals, which is exactly what
+they were written to become.
+
+**Standings remain closed.** No score path was added or enabled: `tournament_scores` appears nowhere in
+`tournaments/*.js` or `ncb/gateway.js`, the roster answers `basis: 'attempt-rows'`, arms A2/A3/A12 still
+assert no score-shaped column, answer field or roster word, and an open (unfiled) start is excluded from
+the roster so merely playing a board cannot mint a standing. Completion-based standings are not verified
+scoring, and nothing here says they are.
 
 ## 6. Provenance of these claims
 

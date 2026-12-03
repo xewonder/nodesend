@@ -2,6 +2,25 @@
 
 Status: binding for every branch that touches `tournament_attempts`, `App.jsx`'s
 `writeTournamentAttempt`, `src/services/attemptRecovery.js` or the club board launch funnel.
+
+> **2026-12-03, workstream B (`h5/prov-ns`, head `6c0f81e`) — §4's ask is SUPERSEDED on the server side,
+> and §4a's refusal name was not the one that shipped.** This contract asked for either a recorded-hand
+> read refused as `club_provenance_refused` (422) or a server-stamped source column. Owner ruling U-2
+> settled the question underneath both: neither is an origin proof, because a read of a client-authored
+> table shows ownership and not provenance, and a column stamped at submission time still has a submission
+> as its subject. What the relay now does is make the **authorized start** the subject: the play route
+> writes the attempt row and its provenance before any recording is named, and a submission can only
+> complete it. The shipped refusal names are `attempt_not_authorized`, `recorded_hand_unverified`,
+> `recorded_hand_scope_mismatch`, `attempt_already_recorded`, `board_deal_changed`,
+> `provenance_bridge_unavailable` and `provenance_storage_unconfigured` — all registered NodeSend-only, so
+> no published client contract claims a Greta translation that does not exist. **Everything this contract
+> requires of the §4a refusal still holds and was carried over deliberately**: one name for absent,
+> foreign and unattributable so the route adds no existence oracle (arm U2 asserts byte-identity), no
+> change to the archive lifecycle, and no new table role. §5's `automatic:false` rule for single-sided
+> server naming is untouched. See `TOURNAMENT-ATTEMPT-PROVENANCE.md` §7 and
+> `reports/h11-prov/TOURNAMENT-PROVENANCE-SCHEMA-FINAL.md`; the club-side arms H1–H10 of
+> `verify-club-attempt-provenance.mjs` still pass, and **H3 — which recorded the collision as an accepted
+> write — is now an executed refusal with H3b as its control.**
 Base: NodeSend published main = `12b1095e91797a8bfb95b8fe9fadf219fa59f010`, merged into this
 branch as `h3/club-ns` (`merge-base --is-ancestor 12b1095 HEAD` is TRUE; `pub/main...HEAD` =
 0 behind / 7 ahead). Earlier base `f162df1` (this branch rebased `bd814f7` → `922d61f` onto it)
