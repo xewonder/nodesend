@@ -705,22 +705,30 @@ const badSeat = await call('POST', `/tournaments/${stateSet}/attempts`, {
 const badHandId = await call('POST', `/tournaments/${stateSet}/attempts`, {
   token: 'tok-owner', body: { board_number: '1', original_seat: 'South', recorded_hand_id: "1' OR '1'='1" }
 });
-/* TWO AXES, TWO ANSWERS, MEASURED SEPARATELY — and the second one is a finding, not a pass.
+/* TWO AXES, TWO ANSWERS, MEASURED SEPARATELY.
  *
- * An ORDINARY session may not attempt a draft: publication gates it by name. That is the rule the
- * completion order asks this gate to prove, and A9a proves it.
+ * An ORDINARY session may not attempt a draft: publication gates it by name (A9a).
  *
- * An ADMIN may. `resolveTournamentAccess` returns `play: true` in the admin branch BEFORE the status
- * test (`tournaments/tournamentAuthorization.js:237-240` club, `:250` public), deliberately, because
- * the board-start route is guarded on the same axis — so an admin who cannot play a draft board cannot
- * REVIEW one, and `verify-tournaments-gateway.mjs` 12h3b pins exactly that reachability ("nothing
- * importable is unreachable"). I implemented the tightening (play gated on published for the admin
- * branches, in NodeSend's copy, the frontend's `tournamentContracts.js` and the contract fixture) and
- * 12h3b went red, which is the two-copies-agree machinery working as designed and telling me the
- * change is a product regression rather than a free win. It is therefore NOT in this candidate, and
- * the residual is recorded instead: an admin attempt on a draft creates a real roster row for a set
- * nobody else can enter. Owner decision, not a silent weakening either way. A9b measures the current
- * behaviour so that if it is ever changed the arm goes red and this paragraph has to be updated. */
+ * An ADMIN may not either — and that is a CHANGE at this head, not the state this file carried. The
+ * residual recorded here through `011b252` read: "`resolveTournamentAccess` returns `play: true` in the
+ * admin branch BEFORE the status test, deliberately, because the board-start route is guarded on the
+ * same axis — so an admin who cannot play a draft board cannot REVIEW one … an admin attempt on a draft
+ * creates a real roster row for a set nobody else can enter. Owner decision, not a silent weakening
+ * either way. A9b measures the current behaviour so that if it is ever changed the arm goes red and this
+ * paragraph has to be updated." It went red. This is that update.
+ *
+ * THE OWNER DECISION ARRIVED (item 3, 2026-12-03) and it resolved the tension the earlier paragraph had
+ * to leave open, because that paragraph was weighing two things with one lever: the REVIEW need and the
+ * RECORDING act. They are now two routes. `POST /tournaments/:id/preview/boards/:n/start` grants the
+ * review and writes nothing; `POST /tournaments/:id/attempts` requires `status = 'published'` read from
+ * storage. So the tightening is NOT inside `resolveTournamentAccess` — the `play` axis still answers true
+ * for an admin on a draft, which is what keeps 12h3b's reachability claim ("nothing importable is
+ * unreachable") true — and the publication requirement sits on the WRITE decision, where the fact it
+ * protects (an attempt row is a competitive fact) actually lives.
+ *
+ * A9b therefore now asserts the closed state. Its DISCRIMINATOR is A9b2: the same caller, the same body,
+ * the same set once PUBLISHED, writes a row. Without that pair A9b would be satisfied by an attempt route
+ * that was simply broken. */
 const rowsAfterDraftAdmin = rows.tournament_attempts.length;
 const memberDraftWrite = await call('POST', `/tournaments/${guardedId2}/attempts`, {
   token: 'tok-member', body: { board_number: '1', original_seat: 'North', recorded_hand_id: '8105' }
@@ -729,9 +737,10 @@ check('A9a. an ordinary member is refused an attempt on an UNPUBLISHED club set 
   memberDraftWrite.status === 403 && String(memberDraftWrite.body?.error) === 'tournament_not_published'
     && rows.tournament_attempts.filter((r) => String(r.recorded_hand_id) === '8105').length === 0,
   `${memberDraftWrite.status}/${memberDraftWrite.body?.error}`);
-check('A9b. KNOWN RESIDUAL, MEASURED: an ADMIN is granted play on a draft by the review override, so an admin attempt on an unpublished set is accepted and does create a roster row',
-  draftWrite.status === 200 && rowsAfterDraftAdmin === 1,
-  `adminDraftAttempt=${draftWrite.status} rows=${rowsAfterDraftAdmin} (gate=resolveTournamentAccess admin branch, see the arm comment)`);
+check('A9b. CLOSED RESIDUAL (was: KNOWN RESIDUAL, measured accepting): an ADMIN may no longer file an attempt on a DRAFT either — the write is refused by name and zero rows appear, so a review play can no longer enter the standings',
+  draftWrite.status === 403 && String(draftWrite.body?.error) === 'tournament_not_published'
+    && rowsAfterDraftAdmin === 0,
+  `adminDraftAttempt=${draftWrite.status}/${draftWrite.body?.error} rows=${rowsAfterDraftAdmin} (owner decision item 3, 2026-12-03; the review path is POST …/preview/boards/:n/start, which writes nothing)`);
 check('A10. an invalid board progression is refused — a board the set does not hold cannot be attempted, and no row appears',
   phantomBoard.status === 404 && String(phantomBoard.body?.error) === 'board_not_found'
     && rows.tournament_attempts.length === rowsBeforeShape,
@@ -741,6 +750,143 @@ check('A11. an incomplete attempt cannot be filed: no hand id, an illegal seat a
     && [noHand, badSeat, badHandId].map((r) => String(r.body?.error)).join(',').includes('invalid_')
     && rows.tournament_attempts.length === rowsBeforeShape,
   `${noHand.status}/${noHand.body?.error} ${badSeat.status}/${badSeat.body?.error} ${badHandId.status}/${badHandId.body?.error} rows=${rows.tournament_attempts.length}/${rowsBeforeShape}`);
+
+/* ══ P. THE AUTHORIZED ADMINISTRATIVE PREVIEW (owner decision item 3, 2026-12-03) ══
+ *
+ * THE THREE ISOLATION PROPERTIES, MEASURED THROUGH THE REAL RELAY ON THE FAKE VENDOR. This section is
+ * deliberately not a unit test of the predicate: it drives the mounted router over HTTP with the same
+ * in-memory NCB the rest of this file uses, so it can read the two things a predicate cannot — the ROWS
+ * storage actually holds, and the CALL TRAIL of what the relay dialled.
+ *
+ *   P2/P3  ISOLATION A — no attempt row is created by a preview, by ANY route, for ANY caller.
+ *   P4/P5  ISOLATION B — the published standings basis does not move.
+ *   P6     ISOLATION C — competitive eligibility is not settable and no Community/library surface is read.
+ *
+ * EVERY ONE OF THEM IS PAIRED (P7, P8, P9) with an arm that performs the equivalent PUBLISHED act and
+ * observes the row and the roster actually change. That pairing is the whole point: an isolation arm that
+ * counts zero rows also passes when the write path is broken, and a gate cannot tell those two apart
+ * unless something proves the write path is alive on the same fixture. */
+resetStorage();
+const pvDraft = (await call('POST', '/tournaments', {
+  token: 'tok-clubadmin', body: { name: 'Preview Draft', visibility: 'club', club_id: '10', boards: [legalBoard(1), legalBoard(2)] }
+})).body?.data?.id;
+const pvPeer = (await call('POST', '/tournaments', {
+  token: 'tok-clubadmin', body: { name: 'Published Peer', visibility: 'club', club_id: '10', boards: [legalBoard(1)] }
+})).body?.data?.id;
+await call('POST', `/tournaments/${pvPeer}/publish`, { token: 'tok-clubadmin' });
+const pvSeed = await call('POST', `/tournaments/${pvPeer}/attempts`, {
+  token: 'tok-member', body: { board_number: '1', original_seat: 'North', recorded_hand_id: '9301' }
+});
+const pvRowsBefore = rows.tournament_attempts.length;
+const pvRosterPeerBefore = await call('GET', `/tournaments/${pvPeer}/participants`, { token: 'tok-clubadmin' });
+const pvRosterDraftBefore = await call('GET', `/tournaments/${pvDraft}/participants`, { token: 'tok-clubadmin' });
+const pvCallsBefore = calls.data.length;
+const pvPreview = await call('POST', `/tournaments/${pvDraft}/preview/boards/1/start`, {
+  token: 'tok-clubadmin', body: { original_seat: 'East' }
+});
+const pvWindow = calls.data.slice(pvCallsBefore);
+check('P0. SETTING UP WITHOUT ASSUMING IT: the draft imported, the peer published and a real attempt landed on the peer, so every zero-delta below is measured against a non-empty baseline',
+  pvSeed.status === 200 && pvRowsBefore === 1 && pvRosterPeerBefore.status === 200
+    && (pvRosterPeerBefore.body?.data?.participants ?? []).length === 1,
+  `seed=${pvSeed.status}/${pvSeed.body?.error} rows=${pvRowsBefore} roster=${JSON.stringify(pvRosterPeerBefore.body?.data?.participants ?? []).slice(0, 120)}`);
+check('P1. an authorized club admin previews a DRAFT board and is served THE STORED DEAL, explicitly marked preview and un-persisted',
+  pvPreview.status === 200 && pvPreview.body?.data?.preview === true
+    && pvPreview.body?.data?.persisted === false && pvPreview.body?.data?.attempt_write_permitted === false
+    && String(pvPreview.body?.data?.board_number) === '1' && pvPreview.body?.data?.original_seat === 'East'
+    && pvPreview.body?.data?.tournament_status === 'draft'
+    && Object.keys(pvPreview.body?.data?.hands ?? {}).length === 4,
+  `${pvPreview.status}/${pvPreview.body?.error ?? 'ok'} ${JSON.stringify(pvPreview.body?.data ?? pvPreview.body).slice(0, 150)}`);
+check('P2. ISOLATION A — the attempt-row count is IDENTICAL before and after the preview, and the vendor call trail for that window contains no create, update or delete at all',
+  rows.tournament_attempts.length === pvRowsBefore && pvWindow.length > 0
+    && pvWindow.every((entry) => !/\/data\/(create|update|delete)\//.test(String(entry.pathname ?? ''))),
+  `before=${pvRowsBefore} after=${rows.tournament_attempts.length} window=${JSON.stringify(pvWindow.map((c) => `${c.method} ${String(c.pathname ?? '').replace(/^\/api\/v1/, '')}`)).slice(0, 200)}`);
+const pvStoredForDraft = rows.tournament_attempts.filter((row) => String(row.tournament_id) === String(pvDraft));
+check('P3. ISOLATION A, from storage rather than from the response: NO attempt row exists for the previewed set, from any player, under any board — so there is nothing for a later read to forget to filter',
+  pvStoredForDraft.length === 0,
+  JSON.stringify(pvStoredForDraft).slice(0, 160));
+const pvRosterPeerAfter = await call('GET', `/tournaments/${pvPeer}/participants`, { token: 'tok-clubadmin' });
+const pvRosterDraftAfter = await call('GET', `/tournaments/${pvDraft}/participants`, { token: 'tok-clubadmin' });
+check('P4. ISOLATION B — the PUBLISHED standings basis is byte-identical across the preview, and the previewed draft still reports an empty roster',
+  pvRosterPeerAfter.status === 200
+    && JSON.stringify(pvRosterPeerAfter.body?.data) === JSON.stringify(pvRosterPeerBefore.body?.data)
+    && (pvRosterDraftAfter.body?.data?.participants ?? []).length === 0,
+  `peer-before=${JSON.stringify(pvRosterPeerBefore.body?.data).slice(0, 130)} peer-after=${JSON.stringify(pvRosterPeerAfter.body?.data).slice(0, 130)} draft=${JSON.stringify(pvRosterDraftAfter.body?.data?.participants ?? null).slice(0, 80)}`);
+check('P5. ISOLATION B names its basis honestly: the roster still answers basis "attempt-rows" and carries no preview-derived entry, no score and no eligibility word',
+  pvRosterPeerAfter.body?.data?.basis === 'attempt-rows'
+    && !/preview|score|competitive|eligib/i.test(JSON.stringify(pvRosterPeerAfter.body?.data)),
+  `basis=${pvRosterPeerAfter.body?.data?.basis} wire=${JSON.stringify(pvRosterPeerAfter.body?.data).slice(0, 150)}`);
+const pvWire = JSON.stringify(pvPreview.body ?? {});
+check('P6. ISOLATION C — the preview answer sets no eligibility and states no result: no field of it is score- or eligibility-shaped, and the four declared effects all read "none"',
+  !/"(score|competitive_eligible|boards_completed|is_replay|points|ranking)"/i.test(pvWire)
+    && Object.values(pvPreview.body?.data?.effects ?? {}).every((value) => value === 'none')
+    && Object.keys(pvPreview.body?.data?.effects ?? {}).length === 4,
+  pvWire.slice(0, 200));
+// THE PAIRED DISCRIMINATORS. Without these, P2/P3/P4 would be equally satisfied by a dead write path.
+await call('POST', `/tournaments/${pvDraft}/publish`, { token: 'tok-clubadmin' });
+const pvReal = await call('POST', `/tournaments/${pvDraft}/attempts`, {
+  token: 'tok-clubadmin', body: { board_number: '1', original_seat: 'East', recorded_hand_id: '9302' }
+});
+const pvRosterDraftPublished = await call('GET', `/tournaments/${pvDraft}/participants`, { token: 'tok-clubadmin' });
+check('P7. DISCRIMINATOR for P2/P3/P4: the SAME admin, the SAME board, the SAME set once published — a row IS created and the roster DOES move. So the zero deltas above were produced by the preview being a preview, not by writes being broken',
+  pvReal.status === 200 && rows.tournament_attempts.length === pvRowsBefore + 1
+    && (pvRosterDraftPublished.body?.data?.participants ?? []).length === 1,
+  `real=${pvReal.status}/${pvReal.body?.error ?? 'ok'} rows=${rows.tournament_attempts.length}/${pvRowsBefore + 1} roster=${JSON.stringify(pvRosterDraftPublished.body?.data?.participants ?? []).slice(0, 130)}`);
+const pvPreviewAfterPublish = await call('POST', `/tournaments/${pvDraft}/preview/boards/1/start`, {
+  token: 'tok-clubadmin', body: { original_seat: 'East' }
+});
+check('P8. DISCRIMINATOR for the draft axis: previewing that same set NOW that it is published flips to 409 preview_requires_draft — the grant tracks the stored column, not the caller, the route or a body field',
+  pvPreviewAfterPublish.status === 409 && String(pvPreviewAfterPublish.body?.error) === 'preview_requires_draft',
+  `${pvPreviewAfterPublish.status}/${pvPreviewAfterPublish.body?.error}`);
+check('P9. DISCRIMINATOR for P1: the ordinary start route still answers 200 on a published set, so the preview payload above is not simply what every POST returns',
+  (await call('POST', `/tournaments/${pvDraft}/boards/2/start`, { token: 'tok-clubadmin', body: { original_seat: 'North' } })).status === 200,
+  'start route dead');
+
+// ── who is refused, and whether the refusals disclose anything ────────────────────────────────
+resetStorage();
+const pvForeign = (await call('POST', '/tournaments', {
+  token: 'tok-clubadmin', body: { name: 'Other Club Draft', visibility: 'club', club_id: '10', boards: [legalBoard(1)] }
+})).body?.data?.id;
+const pvAnon = await call('POST', `/tournaments/${pvForeign}/preview/boards/1/start`, { token: '', body: { original_seat: 'North' } });
+const pvMember = await call('POST', `/tournaments/${pvForeign}/preview/boards/1/start`, { token: 'tok-member', body: { original_seat: 'North' } });
+const pvStranger = await call('POST', `/tournaments/${pvForeign}/preview/boards/1/start`, { token: 'tok-other', body: { original_seat: 'North' } });
+const pvAbsent = await call('POST', '/tournaments/999999/preview/boards/1/start', { token: 'tok-clubadmin', body: { original_seat: 'North' } });
+const pvOwnerless = await call('POST', '/tournaments/7/preview/boards/1/start', { token: 'tok-clubadmin', body: { original_seat: 'North' } });
+const refusalBytes = (r) => `${r.status}:${JSON.stringify(r.body)}`;
+check('P10. NO EXISTENCE ORACLE: a member of the owning club, an admin of a DIFFERENT club, a tournament id that does not exist and an id nobody owns all answer BYTE-IDENTICALLY (403 preview_not_authorized)',
+  pvMember.status === 403 && pvStranger.status === 403 && pvAbsent.status === 403 && pvOwnerless.status === 403
+    && new Set([refusalBytes(pvMember), refusalBytes(pvStranger), refusalBytes(pvAbsent), refusalBytes(pvOwnerless)]).size === 1
+    && String(pvMember.body?.error) === 'preview_not_authorized',
+  [pvMember, pvStranger, pvAbsent, pvOwnerless].map((r) => `${r.status}/${r.body?.error}`).join(' '));
+check('P10b. an ANONYMOUS preview is 401 with no target-dependent wording, and writes nothing',
+  pvAnon.status === 401 && rows.tournament_attempts.length === 0, `${pvAnon.status}/${pvAnon.body?.error}`);
+check('P10c. the constant refusal names no identifier, no column and no lifecycle state of the target it refused',
+  Object.keys(pvMember.body ?? {}).sort().join(',') === 'detail,error'
+    && !/owner_user_id|player_user_id|club_id|user_id/i.test(JSON.stringify(pvMember.body)),
+  JSON.stringify(pvMember.body).slice(0, 170));
+const pvLie = await call('POST', `/tournaments/${pvForeign}/preview/boards/1/start`, {
+  token: 'tok-clubadmin', body: { original_seat: 'North', preview: true, score: 99, user_id: '1', competitive_eligible: 1 }
+});
+check('P11. a body cannot DECLARE a preview, a score, a player or an eligibility flag: all four are refused by name as client_identity_refused and no row appears',
+  pvLie.status === 400 && String(pvLie.body?.error) === 'client_identity_refused'
+    && rows.tournament_attempts.length === 0
+    && ['preview', 'score', 'user_id', 'competitive_eligible'].every((field) => String(pvLie.body?.detail ?? '').includes(field)),
+  `${pvLie.status}/${pvLie.body?.error} ${String(pvLie.body?.detail ?? '').slice(0, 150)}`);
+const pvCrossTour = await call('POST', '/tournaments', {
+  token: 'tok-clubadmin', body: { name: 'Second Draft', visibility: 'club', club_id: '10', boards: [legalBoard(1)] }
+});
+const pvCrossId = pvCrossTour.body?.data?.id;
+const pvWrongBoard = await call('POST', `/tournaments/${pvCrossId}/preview/boards/9/start`, { token: 'tok-clubadmin', body: { original_seat: 'North' } });
+check('P11b. an authorized previewer naming a board the draft does not hold gets board_not_found, and still writes nothing',
+  pvWrongBoard.status === 404 && String(pvWrongBoard.body?.error) === 'board_not_found'
+    && rows.tournament_attempts.length === 0,
+  `${pvWrongBoard.status}/${pvWrongBoard.body?.error}`);
+const pvLibraryWindow = calls.data.filter((entry) => /recorded_hands|community_games|replay_attempts|game_analysis|club_board_collections|club_collection_boards/.test(String(entry.pathname ?? '')));
+check('P12. ISOLATION C, at the vendor boundary: no preview in this whole run dialled a recorded-hand, community, replay, analysis or club-collection table — the surfaces that hold Community results are never named',
+  pvLibraryWindow.length === 0, JSON.stringify(pvLibraryWindow.slice(0, 3)));
+const pvNoStore = await call('POST', '/tournaments/1/preview/boards/1/start', { token: 'tok-owner', body: { original_seat: 'North' } });
+check('P13. preview fails CLOSED with the relay rather than inventing an answer when storage cannot be consulted (here: a target nobody can resolve), and never a silent success',
+  pvNoStore.status !== 200 && rows.tournament_attempts.length === 0,
+  `${pvNoStore.status}/${pvNoStore.body?.error}`);
 
 // Standings correctness, including the attempt-spam route to a better rank.
 resetStorage();
