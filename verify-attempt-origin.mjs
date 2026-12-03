@@ -194,7 +194,13 @@ const HANDS = {
   'rh-right-board': { owner: 'p1', board_ref: { tournament_id: '9', board_number: '1' } },
   'rh-wrong-board': { owner: 'p1', board_ref: { tournament_id: '9', board_number: '4' } },
   'rh-cross-set': { owner: 'p1', board_ref: { tournament_id: '11', board_number: '1' } },
-  'rh-foreign': { owner: 'p2', board_ref: { tournament_id: '9', board_number: '1' } }
+  'rh-foreign': { owner: 'p2', board_ref: { tournament_id: '9', board_number: '1' } },
+  // Two recordings that are never FILED in any arm's happy path: `rh-board5` is the hand a contradictory
+  // row would be completed with (U6c), and `rh-second-free` is a valid, unclaimed recording for a board
+  // that already has one (U8e). Both belong to p1 and both carry the right reference, so the only thing
+  // that can refuse them is the guard each arm is about.
+  'rh-board5': { owner: 'p1', board_ref: { tournament_id: '9', board_number: '5' } },
+  'rh-second-free': { owner: 'p1', board_ref: { tournament_id: '9', board_number: '1' } }
 };
 
 // A REAL 52-CARD DEAL, generated rather than typed: the board validator requires four arrays of thirteen
@@ -625,6 +631,36 @@ async function main() {
     assert.strictEqual(forgedStart.body.error, 'client_identity_refused', JSON.stringify(forgedStart.body));
     assert.strictEqual(filedRows(rig).length, 1, 'a refused body must not have filed anything');
   });
+  /* ── REFUSAL 6c / 8e: THE TWO GUARDS A PLANT SHOWED WERE OTHERWISE UNCOVERED.
+     These arms were written AFTER `attempt-origin-plants.mjs` first ran, and the reason is on the record:
+     plants PL6 and PL9 removed two guards and NO arm went red. Two arms that look like they cover a rule
+     while a different check is what actually fires are worse than no arms, because they make the suite read
+     as coverage. So the two storage states are now rigged directly — which is also the only way to reach
+     them, since the lifecycle itself cannot produce a row that says `recorded` while holding nothing, nor
+     hand a filed row a second free recording. */
+  rig.attempts().push({
+    id: 'contradiction-1', tournament_id: '9', board_number: '5', recorded_hand_id: null,
+    original_seat: 'North', player_user_id: 'p1', user_id: SERVICE_ID,
+    provenance_source: 'server_start', provenance_state: 'recorded',
+    provenance_board_fp: '', provenance_hand: 'verified'
+  });
+  const contradiction = await call('POST', '/tournaments/9/attempts', { body: { board_number: '5', original_seat: 'North', recorded_hand_id: 'rh-board5' } });
+  await check('U6c. FAIL CLOSED: a row that claims to be RECORDED while holding no recording — and carries server_start, so no other guard fires — is refused as a contradiction instead of being completed', async () => {
+    assert.strictEqual(contradiction.status, 502, JSON.stringify(contradiction.body));
+    assert.strictEqual(contradiction.body.error, 'attempt_identity_unverified', JSON.stringify(contradiction.body));
+    assert.strictEqual(contradiction.body.retryable, false);
+    const row = rig.attempts().find((r) => r.id === 'contradiction-1');
+    assert.strictEqual(row.recorded_hand_id, null, 'the refused bind must not have filled the contradictory row');
+  });
+  const resubmit = await call('POST', '/tournaments/9/attempts', { body: { board_number: '1', original_seat: 'South', recorded_hand_id: 'rh-second-free' } });
+  await check('U8e. IMMUTABLE RECORDING: an attempt already filed against a recording cannot be re-pointed at a different one — the row keeps its hand id and the second submission is refused by name', async () => {
+    assert.strictEqual(resubmit.status, 409, JSON.stringify(resubmit.body));
+    assert.strictEqual(resubmit.body.error, 'attempt_already_recorded', JSON.stringify(resubmit.body));
+    const filed1 = rig.attempts().find((r) => r.player_user_id === 'p1' && r.board_number === '1');
+    assert.strictEqual(filed1.recorded_hand_id, 'rh-right-board', 'the recording the server bound first is the recording the row keeps');
+    assert.strictEqual(filed1.provenance_state, 'recorded');
+  });
+
   await check('U13. THE VOCABULARIES ARE CLOSED: the store never writes a provenance value outside the frozen sets in tournamentSchema.js', async () => {
     const seen = rig.attempts();
     for (const row of seen) {
