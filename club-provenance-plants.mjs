@@ -7,6 +7,14 @@
  * The two touched files are restored from the ORIGINAL BYTES after every plant, and the last line
  * proves it. Nothing here is a product change; it is a temporary wound.
  *
+ * REPAIR (2026-12-03, h9-final-ns integration; harness only, no product change): P5 and P6
+ * carried the pre-preview shape of the recordAttempt case, so on the integrated tree their
+ * injection produced a file that does not parse — the gate crashed, printed no FAIL lines, and
+ * this harness reported 'the gate stayed green with the decision broken' for plants that had
+ * never taken effect. Both injected lines now match the shipped shape, the line-ending form is
+ * detected rather than hardcoded, and an unparseable mutation or a crashed gate is reported
+ * INVALID (still counted against the run) instead of being read as evidence about an arm.
+ *
  * Anchoring rule: a plant names its target by the CASE LABEL it lives under and then searches
  * forward for the decision line, because several of these lines are textually identical across
  * cases — anchoring on the line alone would wound the wrong branch and the plant would prove
@@ -23,7 +31,14 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const CLUB = path.join(ROOT, 'clubs', 'clubAuthorization.js');
 const TOURN = path.join(ROOT, 'tournaments', 'tournamentAuthorization.js');
 const GATE = 'verify-club-attempt-provenance.mjs';
-const EOL = '\r\n'; // both files are pure CRLF (measured: 1061 / 1278 CRLF pairs, one per line)
+/*
+ * The line-ending form is DETECTED from the bytes, never hardcoded. It used to be
+ * `const EOL = '\r\n'` with the then-current CRLF counts in the comment, and that comment went
+ * stale the moment the preview commit lengthened the tournament file. A stale constant here is
+ * not cosmetic: splitting an LF file by CRLF yields ONE giant line, so every case-label anchor
+ * stops matching and a plant silently never applies — which reads as an arm that cannot be false.
+ */
+const eolOf = (buf) => (buf.toString('utf8').includes('\r\n') ? '\r\n' : '\n');
 
 const START_CLUB_BOARD = "    case 'startClubBoard': {";
 const RECORD_ATTEMPT = "    case 'recordAttempt': {";
@@ -56,13 +71,13 @@ const PLANTS = [
   {
     name: 'P5 the attempts relay answers a private foreign set exactly like a missing one (the H9 measured-residual pin)',
     file: TOURN, at: RECORD_ATTEMPT, search: "refuse(access.reason ?? 'owner_only', 403)", mode: 'replace',
-    line: "        : refuse('tournament_not_found', 404); // MUTANT P5 flattens ownership into non-existence",
+    line: "      if (!access.play) return refuse('tournament_not_found', 404); // MUTANT P5 flattens ownership into non-existence",
     mustRedden: ['H9.']
   },
   {
     name: 'P6 the attempts relay invents a club-shaped refusal name (must be caught by the H10 closed set even though H9 also reddens)',
     file: TOURN, at: RECORD_ATTEMPT, search: "refuse(access.reason ?? 'owner_only', 403)", mode: 'replace',
-    line: "        : refuse('club_provenance_suspected', 403); // MUTANT P6 unlisted refusal name",
+    line: "      if (!access.play) return refuse('club_provenance_suspected', 403); // MUTANT P6 unlisted refusal name",
     mustRedden: ['H10.']
   }
 ];
@@ -71,7 +86,8 @@ const original = new Map();
 for (const f of [CLUB, TOURN]) original.set(f, readFileSync(f));
 
 function applyPlant(p) {
-  const lines = original.get(p.file).toString('utf8').split(EOL);
+  const eol = eolOf(original.get(p.file));
+  const lines = original.get(p.file).toString('utf8').split(eol);
   // A case label can appear in more than one switch of the same file (the authorization switch and
   // the field-validation switch both name `recordAttempt`). The plant targets the occurrence whose
   // body actually holds the decision line, and refuses to run if that is ambiguous.
@@ -86,13 +102,17 @@ function applyPlant(p) {
   const { hit: target } = candidates[0];
   if (p.mode === 'insert-before') lines.splice(target, 0, p.line);
   else lines[target] = p.line;
-  return Buffer.from(lines.join(EOL), 'utf8');
+  return Buffer.from(lines.join(eol), 'utf8');
 }
 
 function runGate() {
   const r = spawnSync(process.execPath, [GATE], { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
-  return { failed: [...out.matchAll(/^FAIL\s+(.+)$/gm)].map((m) => m[1]), code: r.status, out };
+  // A gate that never printed its summary did not run to completion, so an empty FAIL list means
+  // NOTHING was measured — reporting it as green is what let a syntax-broken plant masquerade as
+  // invulnerable arms.
+  const reached = /^RESULTS:/m.test(out);
+  return { failed: [...out.matchAll(/^FAIL\s+(.+)$/gm)].map((m) => m[1]), code: r.status, out, reached };
 }
 
 function restoreAll() {
@@ -120,15 +140,27 @@ for (const p of PLANTS) {
   try { bytes = applyPlant(p); }
   catch (e) { console.log(`ANCHOR-ERROR ${p.name}\n         ${e.message}`); escaped++; continue; }
   writeFileSync(p.file, bytes);
+  const chk = spawnSync(process.execPath, ['--check', p.file], { cwd: ROOT, encoding: 'utf8' });
+  if (chk.status !== 0) {
+    restoreAll();
+    console.log(`INVALID  ${p.name} (the planted file does not parse: ${(chk.stderr || '').split(/\r?\n/)[0].slice(0, 120)})`);
+    console.log('         an invalid plant is a harness defect, not a pass — the arm it names stays UNPROVEN');
+    escaped++;
+    continue;
+  }
   const run = runGate();
   restoreAll();
   const hit = run.failed.filter((n) => p.mustRedden.some((m) => short(n) === m || n.startsWith(m)));
   if (hit.length) {
     console.log(`REDDENED ${p.name}`);
     console.log(`         failed arms: ${run.failed.map(short).join(' ')}`);
+  } else if (!run.reached) {
+    console.log(`INVALID  ${p.name} (the gate never reached its summary line — it crashed, so every arm is unproven)`);
+    console.log(`         output tail: ${run.out.split(/\r?\n/).filter(Boolean).slice(-2).join(' / ').slice(0, 150)}`);
+    escaped++;
   } else {
     console.log(`ESCAPED  ${p.name}`);
-    console.log(`         failed arms: ${run.failed.map(short).join(' ') || '(none — the gate stayed green with the decision broken)'}`);
+    console.log(`         failed arms: ${run.failed.map(short).join(' ') || '(none — the gate ran to its summary and stayed green with the decision broken)'}`);
     escaped++;
   }
 }
