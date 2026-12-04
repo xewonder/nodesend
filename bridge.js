@@ -66,6 +66,10 @@ const { buildClubMount, describeClubStoreState, clubHealth } = require("./clubs"
 // mount's already-built account client, so one credential pool serves both features.
 const { buildTournamentMount, describeTournamentStoreState, tournamentHealth } = require("./tournaments");
 const { buildPersonalMount, describePersonalStoreState, personalHealth } = require("./personal");
+// BIDDING PRACTICE CONTENT (Phase 4) — the published-question store adapter, its service-managed write
+// path and its route family. Same shape as the personal mount, same credential pool, same fail-closed
+// named 503. See bidding/index.js and docs/BIDDING-CONTENT-STORE-CONTRACT.md.
+const { buildBiddingMount, describeBiddingStoreState, biddingHealth } = require("./bidding");
 // System Admin permanent game deletion. It rides the SAME dedicated service account and the SAME
 // `system_admins` authority as Clubs and Tournaments, and it is the only path that may destroy a
 // recorded game: the generic relay's `delete/recorded_hands` authorizes nothing on this deployment
@@ -3519,6 +3523,10 @@ app.get("/health", (req, res) => res.json({
   // feature's privacy claim is that its routes EXIST and fail closed with names; an operator sees
   // exactly that here, and nothing about whose collections exist.
   personalLibrary: personalHealth(personalMount),
+  // Bidding content reports the same three facts, plus the player/service route split — the split IS
+  // the privacy claim here ("no browser write path to content"), so an operator can see it without
+  // reading the router. Still no table names, no bank contents and no token presence beyond a word.
+  biddingPractice: biddingHealth(biddingMount),
   // Game deletion reports the same three facts apart from the others. Deliberately NO table names, ids,
   // or anything about which games exist: /health is unauthenticated on this deployment.
   gameDeletion: gameDeletionHealth(gameDeletionMount),
@@ -4454,6 +4462,23 @@ const personalMount = buildPersonalMount({
   }
 });
 app.use(personalMount.router);
+/* THE BIDDING CONTENT MOUNT — registered HERE, before `app.use(ncbMount.router)`, for the same ordered
+ * reason the personal family is: the generic table relay refuses these four tables by name
+ * (`ncb/biddingTables.js`), so `/bidding` is the only door. Player routes are reads plus the learner's
+ * OWN attempt row; content import, publication, correction and withdrawal are service-token routes and
+ * a player session is refused on them (403) rather than tolerated. An unconfigured deployment answers
+ * `bidding_store_unavailable` from every route — never a 404, and never an empty library, which would be
+ * a claim about the content this relay has not earned the right to make. */
+const biddingMount = buildBiddingMount({
+  env: process.env,
+  clubAccount: clubMount.account || null,
+  authenticate: async (req) => {
+    const resolved = await resolveSessionUser(req);
+    if (!resolved.ok) return { ok: false, status: resolved.status, code: resolved.code };
+    return { ok: true, id: resolved.userId, role: resolved.role };
+  }
+});
+app.use(biddingMount.router);
 /* SYSTEM ADMIN GAME DELETION — mounted alongside the club mount, for the reason `clubs/index.js` gives:
  * an absent route answers 404, and a 404 reads as "NodeSend has no deletion feature" rather than as a
  * configuration refusal. Mounted and 503-ing tells the administrator the truth.
@@ -5053,6 +5078,10 @@ if (require.main === module) {
       // mirrors (`not_migrated`), and an operator must be able to SEE that at boot rather than infer
       // it from a player being told their library cannot load.
       personalLibrary: describePersonalStoreState(),
+      // The bidding content store says the same thing at boot for the same reason, and names the FIRST
+      // schema problem rather than a stack trace: an operator who set both BIDDING_NCB_SCHEMA_JSON and
+      // BIDDING_NCB_SCHEMA_FILE, or who pointed `columns.owner` at `user_id`, must learn which.
+      biddingContent: describeBiddingStoreState(),
       // Printed at boot for the same reason: an administrator whose deletion route cannot reach the
       // store must learn that at startup, not from a 503 on a destructive click.
       gameDeletion: gameDeletionHealth(gameDeletionMount),
@@ -5183,6 +5212,13 @@ module.exports = {
   // repo. `tournamentMount` is what `app.use` registered.
   buildTournamentMount, describeTournamentStoreState, tournamentHealth, tournamentMount,
   buildPersonalMount, describePersonalStoreState, personalHealth, personalMount,
+  // Bidding content, exported on the same footing: the gate exercises the LIVE mount and the shipped
+  // rules — the schema reader the mount consults, the store adapter the routes call, the selection
+  // module that decides a page, and the service that is the only content writer.
+  buildBiddingMount, describeBiddingStoreState, biddingHealth, biddingMount,
+  biddingSchemaConfig: require("./bidding/biddingSchema.js").readBiddingSchemaConfig,
+  biddingBodyFields: require("./bidding/biddingAuthorization.js").BIDDING_BODY_FIELDS,
+  biddingRoutes: require("./bidding/biddingAuthorization.js").BIDDING_ROUTES,
   // Game deletion, exported on the same footing as every other rule here: the gate must exercise the
   // router this process actually serves and the rules the route actually applies — not a copy.
   buildGameDeletionMount, gameDeletionHealth, gameDeletionMount,

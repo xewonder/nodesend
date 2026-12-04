@@ -96,6 +96,11 @@ const TOURNAMENT_GATEWAY_DETAIL = 'tournament rows are served only by the /tourn
 // identity, owner read from storage, positive field lists. `parseTables` filters these names out of
 // `NCB_TABLE_ALLOWLIST` too, so no deployment variable can re-open the door.
 const { PERSONAL_TABLES, PERSONAL_GATEWAY_REFUSAL, PERSONAL_GATEWAY_DETAIL } = require("./personalTables.js");
+// The bidding CONTENT family and the learner's attempt history, refused by the same rule and from the
+// same one-list-of-names as the personal family (`ncb/biddingTables.js` states why both halves of the
+// family are blocked: unreleased curriculum through a generic read, and one account's error record
+// through another). Content exposure is computed by `/bidding` and by nothing else.
+const { BIDDING_TABLES, BIDDING_GATEWAY_REFUSAL, BIDDING_GATEWAY_DETAIL } = require("./biddingTables.js");
 
 /*
  * GAME RECORDS — the relay's DELETE verb, narrowed. `DELETE /games/:recordedHandId` (games/) is the only
@@ -193,7 +198,7 @@ const PLAYER_TABLE_WRITE_POLICY = Object.freeze({
 // AI traffic at a key of their choosing. Both are administrative actions and belong on a route that
 // authorizes them as such, on the same service-account model Clubs uses — not on a player CRUD path.
 const CREDENTIAL_TABLES = ['system_ai_credentials'];
-const NEVER_THROUGH_THE_GATEWAY = [...AUTHORITY_TABLES, ...TOURNAMENT_TABLES, ...PERSONAL_TABLES, ...SERVER_ONLY_TABLES, ...CREDENTIAL_TABLES];
+const NEVER_THROUGH_THE_GATEWAY = [...AUTHORITY_TABLES, ...TOURNAMENT_TABLES, ...PERSONAL_TABLES, ...BIDDING_TABLES, ...SERVER_ONLY_TABLES, ...CREDENTIAL_TABLES];
 const WRITE_VERBS = ['create', 'update', 'delete'];
 function writePermission(verb, table) {
   if (!WRITE_VERBS.includes(verb)) return { allowed: true, policy: PLAYER_TABLE_WRITE_POLICY[table] || 'read' };
@@ -1103,6 +1108,19 @@ function buildNcbGateway({ env = process.env, fetchImpl = null, log = null, gues
           detail: PERSONAL_GATEWAY_DETAIL
         });
       }
+      // The bidding content family and its attempt history, refused at the SAME point in the flow and
+      // with the same precedence — before the credential is parsed, so the answer is a fact about the
+      // table, never a session problem the caller does not have. Through this relay a browser could read
+      // `draft`/`needs_review` rows (unreleased curriculum) and any account's error record; both are
+      // computed by `/bidding` alone, where exposure and ownership are decided server-side.
+      if (isBlockedName(BIDDING_TABLES, table)) {
+        event('ncb_gateway_bidding_table_refused', { table, verb: verbName });
+        return reply(res, 403, {
+          status: 'error', data: null,
+          error: BIDDING_GATEWAY_REFUSAL,
+          detail: BIDDING_GATEWAY_DETAIL
+        });
+      }
       // Game-record tables the player app never deletes. Refused on the VERB only — reading and writing
       // these tables is untouched, because tutoring and analysis flows legitimately do that — and refused
       // before the credential is parsed, so the answer describes the table rule rather than a session
@@ -1289,6 +1307,18 @@ function buildNcbGateway({ env = process.env, fetchImpl = null, log = null, gues
         detail: PERSONAL_GATEWAY_DETAIL
       });
     }
+    // The anonymous family answers WITHOUT a session, so a content read here would publish unreleased
+    // curriculum to strangers and a history read would publish a person's error record. `PUBLIC_TABLES`
+    // is `user_codes` only today; this refusal is what keeps "somebody widened the public set" from
+    // silently making either family anonymous.
+    if (isBlockedName(BIDDING_TABLES, table)) {
+      event('ncb_gateway_public_bidding_table_refused', { table });
+      return reply(res, 403, {
+        status: 'error', data: null,
+        error: BIDDING_GATEWAY_REFUSAL,
+        detail: BIDDING_GATEWAY_DETAIL
+      });
+    }
     if (!PUBLIC_TABLES.includes(table)) {
       event('ncb_gateway_public_table_refused', { table });
       return reply(res, 403, { status: 'error', data: null, error: 'table_not_allowed' });
@@ -1394,6 +1424,7 @@ module.exports = {
   // receives, rather than re-typing them and passing while the shipped surface drifts.
   TOURNAMENT_TABLES, TOURNAMENT_GATEWAY_REFUSAL, TOURNAMENT_GATEWAY_DETAIL, AUTHORITY_TABLES, PLAYER_TABLE_WRITE_POLICY,
   PERSONAL_TABLES, PERSONAL_GATEWAY_REFUSAL, PERSONAL_GATEWAY_DETAIL, isBlockedName,
+  BIDDING_TABLES, BIDDING_GATEWAY_REFUSAL, BIDDING_GATEWAY_DETAIL,
   // The game-record DELETE narrowing, as data — same reason as above: the gate asserts the shipped sets
   // and the refusal names, so a policy edited in one place cannot pass a test written against the other.
   CALLER_DELETE_BLOCKED, CALLER_DELETE_BLOCK_REFUSAL, CALLER_DELETE_OWNER_COLUMN,
