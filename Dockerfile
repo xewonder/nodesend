@@ -28,6 +28,15 @@ COPY games/ ./games/
 # ./personal at boot, so an image missing this directory builds green, passes a restart-length health
 # check, and then crash-loops on `Cannot find module './personal'`. The copy is part of the feature.
 COPY personal/ ./personal/
+# Bidding follows the identical rule, and the failure mode is identical: bridge.js requires ./bidding at
+# boot (the mount is built unconditionally so an unconfigured store answers a named 503 rather than a
+# 404), so an image without this directory builds green, answers a health check for the length of a
+# container restart, and then crash-loops on `Cannot find module './bidding'`. The require closure of
+# ./bidding is exactly the eight files in this directory, all of which are needed: index.js pulls
+# biddingSchema, biddingNcbStore, biddingContentService and biddingAuthorization, and those pull
+# biddingSelection, biddingTimestamp and biddingPreflight. Verified transitively, not by directory
+# listing — see reports/h22-cycle/check-image-closure.mjs on the coordinator's copy.
+COPY bidding/ ./bidding/
 
 ENV PORT=3001
 
