@@ -544,9 +544,35 @@ const GATEWAY_PREFIX = '/ncb';
  */
 const CREDENTIALED_BRIDGE_PATHS = Object.freeze(['/auth/consume-invitation']);
 
+/*
+ * Credentialed CORS by NAMESPACE, for a relay surface whose paths carry identifiers and so cannot be
+ * enumerated one by one: `/bidding/questions/<uid>`, `/bidding/history/<uid>/revisions/<rev>`,
+ * `/bidding/content/questions/<uid>/withdraw`. An exact-path list like the one above is impossible here
+ * without inventing a matcher per route.
+ *
+ * This is the SAME decision `/ncb` already makes (`path === GATEWAY_PREFIX || startsWith(prefix + '/')`),
+ * applied to the bidding mount, and it is why `/bidding` is not added to CREDENTIALED_BRIDGE_PATHS above:
+ * that list is deliberately exact, and verify-ncb-integration 15i asserts its contents verbatim.
+ *
+ * Why a namespace is safe here where a prefix would not be for `/auth`: every route under `/bidding` is
+ * mounted by `buildBiddingMount`, all twelve require either a validated relay session or
+ * BIDDING_SERVICE_TOKEN, and none of them is reachable today from a credentialed browser — production
+ * answers `Access-Control-Allow-Origin: *` with no `Access-Control-Allow-Credentials`, which the browser
+ * discards. So the only thing this changes is that the app's own origin can read responses it is already
+ * authorised to request; every other origin LOSES the wildcard it never needed. Nothing outside this
+ * namespace sees a different browser contract: `/ai`, `/health`, `/auth`, Trickster, quota, multiplayer
+ * and Clubs keep their verbatim today's answer.
+ *
+ * If a future `/bidding` route is ever mounted without session or token protection, it inherits this
+ * treatment — which is why the mount's route table is asserted by verify-bidding-cors rather than trusted.
+ */
+const CREDENTIALED_BRIDGE_NAMESPACES = Object.freeze(['/bidding']);
+
 /** Does this path need the explicit-origin-with-credentials treatment? */
 function isCredentialedCorsPath(path) {
-  return path === GATEWAY_PREFIX || path.startsWith(`${GATEWAY_PREFIX}/`) || CREDENTIALED_BRIDGE_PATHS.includes(path);
+  return path === GATEWAY_PREFIX || path.startsWith(`${GATEWAY_PREFIX}/`)
+    || CREDENTIALED_BRIDGE_NAMESPACES.some((ns) => path === ns || path.startsWith(`${ns}/`))
+    || CREDENTIALED_BRIDGE_PATHS.includes(path);
 }
 
 /**
@@ -1419,7 +1445,7 @@ function buildNcbGateway({ env = process.env, fetchImpl = null, log = null, gues
 // tables would pass while the shipped contract drifted.
 module.exports = {
   buildNcbGateway, createCorsResolver, authUpstreamStatus, signUpOutcomeIsAmbiguous, AUTH_ROUTES, DEFAULT_TABLES, NEVER_THROUGH_THE_GATEWAY,
-  CREDENTIALED_BRIDGE_PATHS, isCredentialedCorsPath,
+  CREDENTIALED_BRIDGE_PATHS, CREDENTIALED_BRIDGE_NAMESPACES, isCredentialedCorsPath,
   // The tournament narrowing, as data: a gate asserts the blocked set and the refusal NAME the caller
   // receives, rather than re-typing them and passing while the shipped surface drifts.
   TOURNAMENT_TABLES, TOURNAMENT_GATEWAY_REFUSAL, TOURNAMENT_GATEWAY_DETAIL, AUTHORITY_TABLES, PLAYER_TABLE_WRITE_POLICY,

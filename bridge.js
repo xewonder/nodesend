@@ -5275,6 +5275,7 @@ module.exports = {
   // or widened — which is how this defect reached production while every /ncb route was already correct.
   corsContractForGate: {
     credentialedBridgePaths: require("./ncb/gateway.js").CREDENTIALED_BRIDGE_PATHS,
+    credentialedBridgeNamespaces: require("./ncb/gateway.js").CREDENTIALED_BRIDGE_NAMESPACES,
     isCredentialed: require("./ncb/gateway.js").isCredentialedCorsPath
   }
 };
