@@ -17,9 +17,9 @@
  * column, CONTENT-DDL-PROPOSAL.md §5). With `shard_count` shards and a per-shard scan ceiling chosen so
  * one shard fits inside one bounded read, the walk is exact: read shard `s`, take its rows in
  * deterministic order, continue at the next shard in this session's shard ORDER. Nothing is skipped,
- * nothing is repeated, and NO REQUEST CAN ASK FOR MORE THAN `max_scan_reads * max_rows_per_scan` ROWS —
- * which is the arithmetic that makes "no endpoint ever returns the whole library" a property of the code
- * rather than a hope.
+ * nothing is repeated, and NO REQUEST CAN ASK FOR MORE THAN `max_fill_reads * max_rows_per_scan` ROWS
+ * (`max_scan_reads` once the page has anything in it) — which is the arithmetic that makes "no endpoint
+ * ever returns the whole library" a property of the code rather than a hope.
  *
  * SEEDED ORDER (owner P0, 2026-12-09: "select from the entire eligible published pool"). Two things a
  * fixed order could not give: a different head row per session, and coverage of the pool rather than of
@@ -368,10 +368,18 @@ async function selectPage(options = {}) {
     readShard, filters = null, bankChannel = null, categories = [],
     avoid = new Set(), recent = new Set(), recentOrder = null,
     classes = { missed: new Set(), seen: new Set() }, cursor = null, seed = null,
-    shardCount = 64, pageSize = 20, maxPageSize = 50, maxScanReads = 8, maxRowsPerScan = 200
+    shardCount = 64, pageSize = 20, maxPageSize = 50, maxScanReads = 8, maxRowsPerScan = 200, maxFillReads = maxScanReads
   } = options;
   if (typeof readShard !== 'function') return { refusal: 'selection_transport_missing' };
   const size = Math.max(1, Math.min(Number(pageSize) || 1, Number(maxPageSize) || 50));
+  // The read budget has two values, and the difference IS the delivery question. A page that has already
+  // served something stops at `maxScanReads` — that is the bound that keeps a wide page from turning into
+  // a library scan (arms 4b/4g/4h). A page that has served NOTHING keeps walking, up to `maxFillReads`,
+  // because stopping early there is not "bounded", it is a false empty: the caller is handed
+  // `windowSpent` and must come back, and the learner who asked for one board gets none. Measured
+  // 2026-12-09: a warm sweep for a learner with attempt history hit exactly this, and Next went inert on
+  // LIBRARY_BANK_INCOMPLETE.
+  const fillCeiling = Math.max(Number(maxScanReads) || 8, Number(maxFillReads) || Number(maxScanReads) || 8);
   const reads = { count: 0, rows: 0 };
   const items = [];                 // fresh-tier selections: { row, shard, index }
   const cache = new Map();          // shard -> { ordered, deferred, heldBack }
@@ -394,7 +402,7 @@ async function selectPage(options = {}) {
 
   const contextOf = () => ({ filters, bankChannel, categories, classes, avoid, recent, seed });
 
-  while (items.length < size && reads.count < maxScanReads && visited.size < order.length) {
+  while (items.length < size && reads.count < (items.length ? maxScanReads : fillCeiling) && visited.size < order.length) {
     if (!cache.has(shard)) {
       const rows = await readShard(shard);
       reads.count += 1;
@@ -500,7 +508,7 @@ async function selectPage(options = {}) {
     // cured by re-serving a row the absolute window refused.
     exhausted: freshServed < size,
     allShardsVisited: visited.size >= order.length,
-    scanStoppedByReads: reads.count >= maxScanReads && freshServed < size,
+    scanStoppedByReads: reads.count >= (freshServed ? maxScanReads : fillCeiling) && freshServed < size,
     reads: reads.count,
     rowsRead: reads.rows
   };

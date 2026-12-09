@@ -598,6 +598,24 @@ await arm('S23', 'when the walk really has seen every shard, it stops issuing a 
     ? true : `cursor=${JSON.stringify(data.nextCursor)} page=${JSON.stringify(data.page)}`;
 });
 
+await arm('S24', 'a page that is still EMPTY keeps walking (bounded by max_fill_reads) instead of answering nothing', async () => {
+  // max_scan_reads forced to 1: one shard read cannot satisfy a filtered `limit=1` request most of the
+  // time, which is the false-empty shape the browser's warm path hit. The fill budget must carry it.
+  const thin = await buildRelay({ rows: BANK_ROWS, limits: { max_scan_reads: 1, max_fill_reads: 24 } });
+  const delivered = []; const readCounts = [];
+  for (let i = 0; i < 8; i += 1) {
+    const res = await thin.call('GET', `/bidding/session?limit=1&seed=sess-24-${i}&category=rebid&difficulty=medium&bidding_system=precision`, { session: 'learner_a' });
+    const data = res.json?.data || {};
+    delivered.push((data.items || []).length);
+    readCounts.push(data.page?.reads ?? -1);
+  }
+  const filled = delivered.filter((n) => n === 1).length;
+  const bounded = readCounts.every((n) => n >= 1 && n <= 24);
+  await thin.close();
+  return filled === 8 && bounded && readCounts.some((n) => n > 1)
+    ? true : `delivered ${filled}/8, shard reads ${readCounts.join(',')} — a one-read budget alone cannot fill these, so walking past it is the claim`;
+});
+
 // ── purity of the new primitives, graded directly (no transport) ────────────
 await arm('S19', 'normaliseSeed/normaliseRecent are total: empty, oversized, duplicated and hostile input all answered', () => {
   const cases = [

@@ -273,7 +273,7 @@ function createBiddingNcbStore({ client, schema, now = Date.now }) {
       avoid: context.avoid, classes: { missed: context.missed, seen: context.seen },
       seed, recent: recentSet, recentOrder,
       shardCount: L.shard_count, pageSize: size, maxPageSize: L.max_page_size,
-      maxScanReads: L.max_scan_reads, maxRowsPerScan: L.max_rows_per_scan
+      maxScanReads: L.max_scan_reads, maxRowsPerScan: L.max_rows_per_scan, maxFillReads: L.max_fill_reads
     });
     if (page.refusal) {
       return page.refusal === 'invalid_cursor' || page.refusal === 'cursor_filter_mismatch'
@@ -305,6 +305,10 @@ function createBiddingNcbStore({ client, schema, now = Date.now }) {
         size, exhausted: page.exhausted, heldBackRows: page.heldBackRows,
         reads: page.reads, rowsRead: page.rowsRead,
         scanCeiling: schema.scanCeiling,
+        // The worst case that was actually in force: `scanCeiling` once the page held anything,
+        // `fillCeiling` while it was still empty. Reported so a bound is read off the payload, not
+        // reconstructed from deployment config.
+        fillCeiling: schema.fillCeiling,
         // Which of the two very different "nothing fresh" facts this is: the bounded window ran out of
         // reads while unread shards remained, or the walk really did see every shard. A client that
         // conflates them is the false-exhaustion defect the owner reported on 2026-12-09 — a learner

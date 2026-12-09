@@ -48,6 +48,11 @@ const DEFAULT_LIMITS = Object.freeze({
   page_size: 20,
   max_page_size: 50,
   max_scan_reads: 8,
+  // Shard reads a selection may issue while the page is STILL EMPTY. Once anything has been served the
+  // budget falls back to `max_scan_reads`, so a wide page can never become a library scan; the extra
+  // headroom exists because an empty answer to a request for one board is a delivery failure wearing the
+  // clothes of a bound (measured 2026-12-09 on the browser's warm path).
+  max_fill_reads: 24,
   shard_count: 64,
   max_rows_per_scan: 200,
   recent_window: 200,
@@ -167,6 +172,7 @@ function readBiddingSchemaConfig(env = {}) {
   const limits = { ...DEFAULT_LIMITS, ...(parsed.limits ?? {}) };
   const boundChecks = [
     ['page_size', 1, 50], ['max_page_size', 1, 200], ['max_scan_reads', 1, 32],
+    ['max_fill_reads', 1, 64],
     ['shard_count', 4, 1024], ['max_rows_per_scan', 10, 1000], ['recent_window', 10, 2000],
     ['recent_list_max', 1, 200]
   ];
@@ -181,8 +187,12 @@ function readBiddingSchemaConfig(env = {}) {
     problems.push(`schema.limits.page_size (${limits.page_size}) exceeds max_page_size (${limits.max_page_size})`);
   }
   // The selection bound that makes "never the whole library" arithmetic rather than intent: a page is
-  // filled from at most max_scan_reads shard reads of at most max_rows_per_scan rows each.
+  // filled from at most max_scan_reads shard reads of at most max_rows_per_scan rows each. `fillCeiling`
+  // is the wider worst case that applies only while the page is still EMPTY (see max_fill_reads), and it
+  // is reported alongside so an operator can read both numbers off the payload instead of reconstructing
+  // them from config.
   const scanCeiling = Number(limits.max_scan_reads) * Number(limits.max_rows_per_scan);
+  const fillCeiling = Number(limits.max_fill_reads) * Number(limits.max_rows_per_scan);
 
   if (problems.length === 0) {
     return {
@@ -202,6 +212,7 @@ function readBiddingSchemaConfig(env = {}) {
         }),
         limits: Object.freeze(limits),
         scanCeiling,
+        fillCeiling,
         // The fixed column grammar of the proposed §7 v2 schema, named here so no caller can invent a
         // column per request. `active_slot` and `select_shard` are the two the revision and pagination
         // designs depend on; both are PROPOSED (reports/h18/STORE/CONTENT-DDL-PROPOSAL.md).
