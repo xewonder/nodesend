@@ -470,16 +470,22 @@ async function selectPage(options = {}) {
   const freshServed = items.length - repeats.length;
   const atShardEnd = lastFresh ? lastFresh.index + 1 >= (cache.get(lastFresh.shard)?.ordered.length ?? 0) : false;
   const lastPos = lastFresh ? Math.max(0, order.indexOf(lastFresh.shard)) : pos;
-  const nextCursor = freshServed >= size
-    // The next request resumes one row after the last FRESH item served — or at the head of the next
-    // shard in this session's order when that shard is spent — so a resumed page never re-offers the
-    // last card it saw, and a page padded with repeats never advances the fresh walk past rows a later
-    // request could still serve as new.
-    ? buildCursor({
-        shard: atShardEnd ? order[(lastPos + 1) % order.length] : lastFresh.shard,
-        ordinal: atShardEnd ? 0 : lastFresh.index + 1,
-        signature: filterSignature(filters, seed)
-      })
+  const shardsRemain = visited.size < order.length;
+  /* A cursor is issued whenever the walk could go further, not only when the page was filled. Without
+   * that a short page is a dead end: the caller holds `exhausted:true` with no way on, re-issues the
+   * identical head request, and gets the identical answer — the shape of the 2026-12-09 false-exhaustion
+   * complaint (the store reported unseen rows remained, the UI said the library was spent).
+   * `page.windowSpent` together with this cursor is what lets a caller advance in ONE bounded extra
+   * request instead of guessing. When no fresh row was served at all, the cursor names the shard the
+   * walk stopped at, at ordinal 0. */
+  const nextCursor = (freshServed >= size || shardsRemain)
+    ? buildCursor(lastFresh
+      // The next request resumes one row after the last FRESH item served — or at the head of the next
+      // shard in this session's order when that shard is spent — so a resumed page never re-offers the
+      // last card it saw, and a page padded with repeats never advances the fresh walk past rows a later
+      // request could still serve as new.
+      ? { shard: atShardEnd ? order[(lastPos + 1) % order.length] : lastFresh.shard, ordinal: atShardEnd ? 0 : lastFresh.index + 1, signature: filterSignature(filters, seed) }
+      : { shard: order[pos % order.length], ordinal: 0, signature: filterSignature(filters, seed) })
     : null;
 
   return {

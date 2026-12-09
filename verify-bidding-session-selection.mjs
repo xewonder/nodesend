@@ -107,7 +107,10 @@ const asClient = (vendor) => ({
 
 // ── fixture content ─────────────────────────────────────────────────────────
 const ENUMS = {
-  categories: ['opening', 'response', 'competitive', 'double', 'slam'],
+  // The app's own practice categories, because the client warms exactly these eight. A relay whose
+  // vocabulary omitted one would answer that warm read with a named `unknown_enumeration` — correct
+  // behaviour, but it would leave the browser-side timing arm with no content to time.
+  categories: ['opening', 'response', 'rebid', 'competitive', 'doubles', 'conventions', 'mixed', 'full_auction'],
   difficulties: ['easy', 'medium', 'difficult'],
   bidding_systems: ['sayc', 'precision'],
   convention_cards: ['none', 'responsive_responses_after_double', 'negative_doubles', 'one_nt_forcing']
@@ -177,6 +180,19 @@ function questionRows(schema, bankId, index, { status = 'validated', difficulty,
   };
 }
 
+/** The filter combinations the client actually asks for, evenly represented. A bank that left one combo
+ *  sparse would make a bounded 8-shard walk return nothing for it — a fixture artefact that reads exactly
+ *  like the production case worth measuring, so the fixture is explicit instead: 96 combos × 12 rows. */
+const COMBOS = [];
+for (const category of ENUMS.categories) {
+  for (const difficulty of ENUMS.difficulties) {
+    for (const system of ENUMS.bidding_systems) {
+      for (const card of ['none', 'negative_doubles']) COMBOS.push({ category, difficulty, system, card });
+    }
+  }
+}
+const BANK_ROWS = COMBOS.length * 12;
+
 const SCHEMA_JSON = {
   tables: {
     banks: 'bidding_question_banks', questions: 'bidding_questions',
@@ -190,7 +206,7 @@ const SCHEMA_JSON = {
 
 /** Assembled relay: mock vendor + shipped mount + loopback listener, with the CORS answer a browser
  *  gate needs (loopback only; the real relay answers its own trusted origins). */
-async function buildRelay({ rows = 120, latencyMs = 0, limits = {}, ownerAttempt = null } = {}) {
+async function buildRelay({ rows = 1152, latencyMs = 0, limits = {}, ownerAttempt = null } = {}) {
   const env = {
     CLUB_NCB_EMAIL: 'svc@example.invalid', CLUB_NCB_PASSWORD: 'not-a-real-secret',
     NCB_PROXY_BASE: 'http://127.0.0.1:9/ncb', NCB_INSTANCE: 'mock_instance',
@@ -211,10 +227,12 @@ async function buildRelay({ rows = 120, latencyMs = 0, limits = {}, ownerAttempt
     user_id: SERVICE_STAMP
   }]);
   for (let i = 0; i < rows; i += 1) {
+    const combo = COMBOS[i % COMBOS.length];
     const { question, decision } = questionRows(schema.schema, bankId, i, {
-      difficulty: ENUMS.difficulties[i % 3],
-      category: ENUMS.categories[i % ENUMS.categories.length],
-      system: ENUMS.bidding_systems[i % 2]
+      difficulty: combo.difficulty,
+      category: combo.category,
+      system: combo.system,
+      card: combo.card
     });
     vendor.seed('bidding_questions', [question]);
     vendor.seed('bidding_question_decisions', [decision]);
@@ -301,7 +319,7 @@ async function buildRelay({ rows = 120, latencyMs = 0, limits = {}, ownerAttempt
 
 // ── serve mode: the loopback relay the browser gate measures against ────────
 if (argv.serve) {
-  const relay = await buildRelay({ rows: Number(argv.rows) || 300, latencyMs: Number(argv.latency) || 0 });
+  const relay = await buildRelay({ rows: Number(argv.rows) || BANK_ROWS, latencyMs: Number(argv.latency) || 0 });
   console.log(`RELAY-READY ${relay.base} rows=${relay.vendor.rows('bidding_questions').length} latency=${Number(argv.latency) || 0}`);
   process.on('SIGTERM', () => { void relay.close().then(() => process.exit(0)); });
   process.on('SIGINT', () => { void relay.close().then(() => process.exit(0)); });
@@ -329,12 +347,12 @@ const uids = (json) => (json?.data?.items || []).map((row) => row.question_uid);
 const SEEDS = Array.from({ length: 40 }, (_, i) => `sess-${i + 1}`);
 const RECENT = (list) => `recent=${list.join(',')}`;
 
-const relay = await buildRelay({ rows: 120, limits: {} });
+const relay = await buildRelay({ rows: BANK_ROWS, limits: {} });
 // A three-row bank spread over the default 64 shards is a fixture where almost every shard is empty, so
 // an 8-read walk cannot reach the rows that matter. These two worlds shrink the shard space, which is
 // what `limits.shard_count` exists for (the sibling gate does the same at 12a–12k).
 const tiny = await buildRelay({ rows: 3, limits: { shard_count: 4 } });
-const narrow = await buildRelay({ rows: 120, limits: { recent_list_max: 8 } });
+const narrow = await buildRelay({ rows: BANK_ROWS, limits: { recent_list_max: 8 } });
 const windowed = await buildRelay({ rows: 4, limits: { shard_count: 4 }, ownerAttempt: { id: 'at-abs-1', owner: 'learner_a', uid: 'bs-000001', verdict: 'reviewable' } });
 await windowed.call('GET', `/__lab/attempt?id=at-abs-1&answeredAt=${encodeURIComponent(new Date(windowed.clock()).toISOString().slice(0, 19).replace('T', ' '))}`);
 
@@ -351,11 +369,10 @@ await arm('S1', 'a seeded limit=1 read returns EXACTLY ONE item, drawn from the 
 
 await arm('S2', 'the recency ledger is honoured SERVER-SIDE: ONE request yields an unseen board (the P0 defect)', async () => {
   const pool = (await relay.call('GET', '/__lab/state')).json.pool;
-  const opening = pool.filter((r) => r.category === 'opening').map((r) => r.uid);
-  // Ten of the `opening` rows named as shown, so unseen content genuinely remains behind them — the
-  // shape of the owner's populated ledger against a real category, not a self-inflicted empty pool.
-  const shown = opening.slice(0, 10);
-  const res = await relay.call('GET', `/bidding/session?limit=1&seed=sess-9&category=opening&${RECENT(shown)}`, { session: 'learner_a' });
+  // The shape of the owner's populated ledger: the last 24 boards this profile displayed, oldest first,
+  // against a pool that still holds hundreds of rows he has not seen.
+  const shown = pool.slice(-24).map((r) => r.uid);
+  const res = await relay.call('GET', `/bidding/session?limit=1&seed=sess-9&${RECENT(shown)}`, { session: 'learner_a' });
   const row = one(res.json);
   if (!row) return `no item served: ${JSON.stringify(res.json).slice(0, 200)}`;
   if (shown.includes(row.question_uid)) return `the relay re-served a board in the ledger (${row.question_uid})`;
@@ -446,7 +463,7 @@ await arm('S9', 'a seeded cursor refuses to resume under a different seed (no si
 
 // ── requirement 5 + 8: nothing that guarded this route stops guarding it ──
 await arm('S10', 'strict admission survives seeding: draft/needs_review/withdrawn rows are never served under any seed', async () => {
-  const extra = await buildRelay({ rows: 40, limits: {} });
+  const extra = await buildRelay({ rows: BANK_ROWS, limits: {} });
   const QC = SCHEMA_JSON.tables.questions;
   const targets = extra.vendor.rows(QC).slice(0, 12);
   targets.forEach((row, i) => { row.status = ['draft', 'needs_review', 'withdrawn'][i % 3]; row.active_slot = null; });
@@ -526,7 +543,9 @@ await arm('S16', 'a pool the learner has seen THROUGHOUT delivers the LEAST rece
 });
 
 await arm('S17', 'a filter set with NOTHING behind it is still the empty-selection class, not a repeat and not an outage', async () => {
-  const res = await tiny.call('GET', '/bidding/session?limit=1&seed=sess-4&category=slam&difficulty=difficult', { session: 'learner_a' });
+  // Every fixture row requires no convention card, so this vocabulary-valid filter matches nothing —
+  // the genuine-empty case, which must never be dressed up as a repeat or as an outage.
+  const res = await tiny.call('GET', '/bidding/session?limit=1&seed=sess-4&convention_card=one_nt_forcing', { session: 'learner_a' });
   const data = res.json?.data || {};
   return (res.status === 200 && (data.items || []).length === 0 && data.page?.exhausted === true && (data.selection?.repeatServed ?? 0) === 0)
     ? true : `status ${res.status} ${JSON.stringify({ items: (data.items || []).length, page: data.page, sel: data.selection })}`;
@@ -542,6 +561,32 @@ await arm('S18', 'naming a uid in `recent` only ever EXCLUDES: the windowed card
   if (served.includes('bs-000001')) return `the card answered inside the window was served anyway: ${served.join(',')}`;
   return (served.length === 3 && sel.avoided === 1 && sel.recentConsulted === 1 && sel.recentMalformed === 0 && (data.page?.repeatServed ?? 0) === 0)
     ? true : `items=${served.join(',')} contentErrors=${JSON.stringify(data.contentErrors || null)} sel=${JSON.stringify(sel)} page=${JSON.stringify(data.page)}`;
+});
+
+await arm('S22', 'a SHORT page still carries a cursor that moves the walk forward (no dead end on windowSpent)', async () => {
+  // 1,152 rows over 64 shards, and a combo narrow enough (24 rows) that eight reads cannot satisfy a
+  // 50-row page: exactly the state where "exhausted, no cursor" strands a caller re-issuing its own head
+  // request.
+  const Q = '/bidding/session?limit=50&seed=sess-22&category=full_auction&difficulty=easy&bidding_system=sayc';
+  const first = await relay.call('GET', Q, { session: 'learner_a' });
+  const data = first.json?.data || {};
+  if (!(data.items || []).length) return `the fixture served nothing at all: ${JSON.stringify(data.page)}`;
+  if (data.page?.exhausted !== true) return `the fixture did not produce a short page (items=${(data.items || []).length})`;
+  if (data.page?.windowSpent !== true) return `short page not reported as a spent window: ${JSON.stringify(data.page)}`;
+  if (!data.nextCursor) return 'a short page with shards remaining issued no cursor — the caller cannot advance';
+  const again = await relay.call('GET', `${Q}&cursor=${encodeURIComponent(data.nextCursor)}`, { session: 'learner_a' });
+  const overlap = (again.json?.data?.items || []).map((r) => r.question_uid).filter((uid) => (data.items || []).map((r) => r.question_uid).includes(uid));
+  return overlap.length === 0 && (again.json?.data?.items || []).length > 0
+    ? true : `resumed page overlapped on ${overlap.length} row(s) or served nothing: ${JSON.stringify(again.json?.data?.page || again.json)}`;
+});
+
+await arm('S23', 'when the walk really has seen every shard, it stops issuing a cursor (the spent pool is terminal)', async () => {
+  // tiny: 3 rows, shard_count 4, so eight reads cover the whole shard space. A filter that matches
+  // nothing must be terminal, not resumable forever.
+  const res = await tiny.call('GET', '/bidding/session?limit=5&seed=sess-23&convention_card=one_nt_forcing', { session: 'learner_a' });
+  const data = res.json?.data || {};
+  return (data.nextCursor === null && data.page?.poolSeenEntirely === true && data.page?.windowSpent === false)
+    ? true : `cursor=${JSON.stringify(data.nextCursor)} page=${JSON.stringify(data.page)}`;
 });
 
 // ── purity of the new primitives, graded directly (no transport) ────────────
