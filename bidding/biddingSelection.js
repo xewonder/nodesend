@@ -16,9 +16,18 @@
  * equality filters DO reach — a shard number, written at import time into `select_shard` (PROPOSED
  * column, CONTENT-DDL-PROPOSAL.md §5). With `shard_count` shards and a per-shard scan ceiling chosen so
  * one shard fits inside one bounded read, the walk is exact: read shard `s`, take its rows in
- * deterministic order, continue at `s+1`. Nothing is skipped, nothing is repeated, and NO REQUEST CAN
- * ASK FOR MORE THAN `max_scan_reads * max_rows_per_scan` ROWS — which is the arithmetic that makes
- * "no endpoint ever returns the whole library" a property of the code rather than a hope.
+ * deterministic order, continue at the next shard in this session's shard ORDER. Nothing is skipped,
+ * nothing is repeated, and NO REQUEST CAN ASK FOR MORE THAN `max_scan_reads * max_rows_per_scan` ROWS —
+ * which is the arithmetic that makes "no endpoint ever returns the whole library" a property of the code
+ * rather than a hope.
+ *
+ * SEEDED ORDER (owner P0, 2026-12-09: "select from the entire eligible published pool"). Two things a
+ * fixed order could not give: a different head row per session, and coverage of the pool rather than of
+ * shards 0..7 forever. Both come from one input, an opaque per-session `seed`: it joins the uid inside
+ * the ordering key (`shuffleKeyOf`) and it permutes the shard visit order (`shardOrder`). Both are pure,
+ * so the walk stays reproducible for a cursor and the exposure window stays auditable; and both
+ * collapse to constants when no seed is sent, so a caller that does not opt in sees the old order
+ * byte-for-byte.
  *
  * THE EXPOSURE GATE IS NOT A FILTER, IT IS A REFUSAL. `matches()` below applies
  * `status === 'validated' AND channel === 'published'` before any other predicate, and it is applied
@@ -28,16 +37,20 @@
  * answers null, and the route turns that into the same 404 as a question that never existed, so an
  * unreleased draft is not distinguishable from a fiction.
  *
- * THE TWO SELECTION RULES AND HOW THEY CANNOT CONTRADICT EACH OTHER:
- *   · recent-exposure avoidance is a GATE: a uid the learner saw inside the avoidance window is not a
- *     candidate at all, however good a teaching pick it is.
- *   · missed-question revision is an ORDERING inside that gate: a uid the learner answered wrongly and
- *     is now outside the window sorts ahead of fresh content, because the point of practice is the miss.
+ * THE THREE SELECTION RULES AND HOW THEY CANNOT CONTRADICT EACH OTHER:
+ *   · recent-exposure avoidance (ANSWERED inside the window) is a GATE: such a uid is not a candidate at
+ *     all, however good a teaching pick it is;
+ *   · the caller's recently-SHOWN list is a TIER, not a gate: those rows are skipped while anything fresh
+ *     is reachable and consulted — an EMPTY page only, never a short one — oldest-shown first and labelled
+ *     in `repeatUids`, because the alternative was the browser rejecting them one GET at a time;
+ *   · missed-question revision is an ORDERING inside the gate: a uid the learner answered wrongly and is
+ *     now outside the window sorts ahead of fresh content, because the point of practice is the miss.
  *   · when the gate leaves too few candidates to fill a page, the page is SHORT and `exhausted` is
- *     reported TOGETHER WITH `heldBackRows`, the count of already-read rows the window refused. Nothing
- *     refused by the window is ever re-served — the window is absolute (the second-pass note in
- *     `selectPage` explains why padding was the defect and not the feature). The store never buys a
- *     bigger page with more reads, and never buys one with the card the learner just answered.
+ *     reported TOGETHER WITH `heldBackRows`, the count of already-read rows the window refused, plus
+ *     `deferredRows` for what the shown-tier held back. Nothing refused by the ABSOLUTE window is ever
+ *     re-served — the window is absolute (the second-pass note in `selectPage` explains why padding was
+ *     the defect and not the feature). The store never buys a bigger page with more reads, and never buys
+ *     one with the card the learner just answered.
  */
 
 const canonical = (value) => String(value ?? '')
@@ -48,19 +61,100 @@ const SERVABLE_QUESTION_STATUSES = Object.freeze(['validated']);
 const SERVABLE_BANK_CHANNELS = Object.freeze(['published']);
 const CURSOR_VERSION = 'v1';
 const B64 = /^[A-Za-z0-9_-]+$/;
+const SEED_TOKEN = /^[A-Za-z0-9_-]{1,32}$/;
+const UID_TOKEN = /^[A-Za-z0-9_-]{1,64}$/;
 
 // ── shard identity (pure: the store needs it to START a walk at a due revision) ──
+
+/** FNV-1a, 32-bit. The one hash this module orders by: identity-stable, cheap, no dependency. */
+function fnv1a(text) {
+  let h = 0x811c9dc5;
+  const s = String(text ?? '');
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
 
 /** FNV-1a over the uid. Derived from IDENTITY, not content, so a correction does not relocate an item
  *  to another shard mid-walk and silently skip or repeat a card. */
 function shardOf(questionUid, shardCount) {
-  let h = 0x811c9dc5;
-  const text = eq(questionUid);
-  for (let i = 0; i < text.length; i += 1) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
+  return fnv1a(eq(questionUid)) % Math.max(1, Number(shardCount) || 64);
+}
+
+// ── seeded selection inputs (owner P0, 2026-12-09: randomization belongs at the source) ──
+
+/**
+ * The session seed is an OPAQUE CLIENT TOKEN, not a number to interpret. Absent or empty means
+ * "answer exactly as before", which is what keeps an existing caller byte-for-byte unchanged: every
+ * seeded key below collapses to a constant, and the shard order collapses to the identity walk.
+ */
+function normaliseSeed(raw) {
+  const text = eq(raw);
+  if (text === '') return { seed: null, error: null };
+  if (!SEED_TOKEN.test(text)) return { seed: null, error: 'invalid_seed' };
+  return { seed: text, error: null };
+}
+
+/**
+ * The caller's bounded recently-shown list, OLDEST FIRST (the shape `practiceRecency.recentShown`
+ * keeps). Two rules, both deliberate:
+ *   · a token that cannot be a question uid is DROPPED AND COUNTED, never matched — a withdrawn or
+ *     renamed card in a stale ledger must not turn the learner's own history into a 400;
+ *   · an over-long list is CLAMPED at the tail (the newest entries) and the cut is REPORTED, never
+ *     silently honoured in part — `selection.recentDropped` says how much was not consulted.
+ * `max` comes from `schema.limits.recent_list_max`, so the ceiling is deployment config, not a
+ * constant a client can outgrow by accident.
+ */
+function normaliseRecent(raw, max = 60) {
+  const list = raw === null || raw === undefined ? []
+    : Array.isArray(raw) ? raw.flatMap((v) => String(v ?? '').split(','))
+    : String(raw).split(',');
+  const accepted = [];
+  let malformed = 0;
+  for (const value of list) {
+    const text = eq(value);
+    if (text === '') continue;
+    if (!UID_TOKEN.test(text)) { malformed += 1; continue; }
+    if (!accepted.includes(text)) accepted.push(text);
   }
-  return h % Math.max(1, Number(shardCount) || 64);
+  const cap = Math.max(1, Number(max) || 1);
+  return {
+    uids: accepted.slice(-cap),
+    malformed,
+    dropped: Math.max(0, accepted.length - cap)
+  };
+}
+
+/** Order key for one row under one seed. 0 when unseeded, so the unseeded comparison falls through to
+ *  the pre-existing (category rotation, uid, revision) order unchanged. */
+function shuffleKeyOf(seed, questionUid) {
+  return seed ? fnv1a(`${seed}|${eq(questionUid)}`) : 0;
+}
+
+/**
+ * The shard visit order. Unseeded this is `0,1,2,…` — the walk every existing cursor was issued
+ * against. Seeded it is a Fisher–Yates permutation of the same indices driven by the seed, so two
+ * sessions read two DIFFERENT slices of the bank. That is what makes the pool-wide claim true inside a
+ * bounded budget: `max_scan_reads` shards of a permuted order cover the library across sessions, where
+ * a fixed order would only ever cover shards 0..max_scan_reads-1. The permutation is a pure function of
+ * (seed, shard_count), so resuming a cursor re-derives the identical order and nothing is skipped or
+ * repeated.
+ */
+function shardOrder(shardCount, seed) {
+  const n = Math.max(1, Number(shardCount) || 64);
+  const order = Array.from({ length: n }, (_, i) => i);
+  if (!seed) return order;
+  let state = (fnv1a(`order|${seed}`) | 0) || 1;
+  for (let i = n - 1; i > 0; i -= 1) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    const j = state % (i + 1);
+    const swap = order[i];
+    order[i] = order[j];
+    order[j] = swap;
+  }
+  return order;
 }
 
 // ── exposure gate ───────────────────────────────────────────────────────────
@@ -131,15 +225,19 @@ function rowMatchesFilters(row, filters) {
 // ── deterministic order ─────────────────────────────────────────────────────
 
 /**
- * Presentation rank inside one shard. Three keys, all stable content, so a re-read of the same bank
- * returns the same order and a cursor means the same thing on the next request:
+ * Presentation rank inside one shard. Four keys, all reproducible, so a re-read of the same bank under
+ * the same seed returns the same order and a cursor means the same thing on the next request:
  *   1. selection class — 0 = a question this learner missed and is due to see again, 1 = never seen,
  *      2 = seen-and-correct (only reachable on the repeat pass);
  *   2. category rotation — the row's first category's position in the configured list, so a page
  *      interleaves categories instead of being twenty openers;
- *   3. question_uid, then revision — the final tie-break is identity, never a random seed and never
- *      `updated_at`, because a clock-dependent order makes a page unreproducible and an exposure window
- *      unauditable.
+ *   3. the SEEDED key — `fnv1a(seed|question_uid)`, 0 when no seed was sent. This is the owner P0 of
+ *      2026-12-09: without it every session walked to the same head row, so two profiles opened on the
+ *      same board. It is entropy over IDENTITY joined with a per-session token, never `updated_at` and
+ *      never a per-request `Math.random()` — a clock- or call-dependent order would make a page
+ *      unreproducible, which is why the original comment forbade it and why that ban still holds;
+ *   4. question_uid, then revision — the final tie-break, so rows that collide in the hash keep a total
+ *      order and a page is still deterministic.
  */
 function rankOf(row, context = {}) {
   const uid = eq(row?.question_uid);
@@ -149,40 +247,56 @@ function rankOf(row, context = {}) {
   // CLASS ORDER (measured, an earlier version had 1 and 2 swapped and served a learner's solved cards
   // ahead of fresh ones): 0 = a due gap, 1 = never attempted, 2 = already answered well. A card the bank
   // has already accepted is the LAST thing a practice page should re-offer, and it is only reachable at
-  // all on the repeat pass once the fresh pool is spent.
+  // all on the repeat pass once the fresh pool is spent. Seeding reorders INSIDE a class; it never
+  // promotes a solved card over an open gap.
   const cls = missed.has(uid) ? 0 : (seen.has(uid) ? 2 : 1);
   const rotation = Array.isArray(context.categories) ? context.categories : [];
   const held = String(row?.categories_csv ?? '').split(',').map(canonical).filter(Boolean);
   const first = held.map((c) => rotation.indexOf(c)).filter((i) => i >= 0).sort((a, b) => a - b)[0];
   const cat = first === undefined ? rotation.length : first;
-  return { cls, cat, uid, revision: Number(row?.revision) || 1 };
+  return { cls, cat, shuffle: shuffleKeyOf(context.seed, uid), uid, revision: Number(row?.revision) || 1 };
 }
 
 function compareRows(a, b) {
   if (a.cls !== b.cls) return a.cls - b.cls;
   if (a.cat !== b.cat) return a.cat - b.cat;
+  if (a.shuffle !== b.shuffle) return a.shuffle - b.shuffle;
   if (a.uid !== b.uid) return a.uid < b.uid ? -1 : 1;
   return a.revision - b.revision;
 }
 
-/** Ordered, exposure-clean rows of one shard, with the avoidance gate already applied. */
+/**
+ * Ordered, exposure-clean rows of one shard, split into the THREE tiers a page is built from.
+ *   · `ordered`   — servable, matches the filters, inside neither window. This is what a page is made of.
+ *   · `deferred`  — servable and filter-matched, but the caller already SHOWN it. Not a candidate while
+ *                   anything fresh is reachable; the last resort when nothing fresh is, ordered
+ *                   least-recently-shown first. Shown is a weaker claim than answered, and the exposure
+ *                   window below is absolute, so the two tiers are disjoint by construction.
+ *   · `heldBack`  — inside the absolute exposure window (the learner ANSWERED it there). Never served,
+ *                   on this pass or any other; counted so a short page names its cause.
+ */
 function orderShard(rows, context = {}) {
   const avoid = context.avoid instanceof Set ? context.avoid : new Set(context.avoid || []);
+  const recent = context.recent instanceof Set ? context.recent : new Set(context.recent || []);
   const classes = context.classes || {};
   const fresh = [];
+  const deferred = [];
   const heldBack = [];
   for (const row of rows || []) {
     if (!isServable(row, context.bankChannel)) continue;               // gate, per row, not trusted
     if (!rowMatchesFilters(row, context.filters)) continue;
-    const entry = { row, rank: rankOf(row, { ...context, classes }) };
+    const uid = eq(row.question_uid);
+    const entry = { row, uid, rank: rankOf(row, { ...context, classes }) };
     // A missed question is due again only once the avoidance window has released it — the gate holds
     // even for the revision queue, so the two rules cannot fight. Ordering alone is `rankOf`'s class.
-    if (avoid.has(eq(row.question_uid))) heldBack.push(entry);
+    if (avoid.has(uid)) heldBack.push(entry);
+    else if (recent.has(uid)) deferred.push(entry);
     else fresh.push(entry);
   }
   fresh.sort((x, y) => compareRows(x.rank, y.rank));
+  deferred.sort((x, y) => compareRows(x.rank, y.rank));
   heldBack.sort((x, y) => compareRows(x.rank, y.rank));
-  return { ordered: fresh, heldBack };
+  return { ordered: fresh, deferred, heldBack };
 }
 
 // ── cursor ──────────────────────────────────────────────────────────────────
@@ -197,11 +311,18 @@ function unb64url(text) {
 }
 
 /** A cursor binds shard + ordinal + the filter signature it was issued for, so page 2 of a filtered
- *  request cannot be answered as page 2 of an unfiltered one. */
-function filterSignature(filters) {
+ *  request cannot be answered as page 2 of an unfiltered one.
+ *
+ *  The seed rides INSIDE that signature rather than as a new cursor field, which is what keeps the
+ *  cursor envelope unchanged for every caller already holding one: unseeded, this string is byte-for
+ *  byte the pre-2026-12-09 signature, so a cursor issued before this deploy still resumes. Seeded, a
+ *  page-2 request under a different seed is refused `cursor_filter_mismatch` instead of silently
+ *  switching order mid-walk — the defect that would read to a learner as skipped or repeated boards. */
+function filterSignature(filters, seed = null) {
   const f = filters || { difficulties: [], categories: [], biddingSystems: [], conventionCards: [] };
-  return [f.difficulties.join('.'), f.categories.join('.'), f.biddingSystems.join('.'), f.conventionCards.join('.')]
+  const base = [f.difficulties.join('.'), f.categories.join('.'), f.biddingSystems.join('.'), f.conventionCards.join('.')]
     .map(b64url).join('|');
+  return seed ? `${base}|${b64url(`seed:${seed}`)}` : base;
 }
 
 function buildCursor({ shard, ordinal, signature }) {
@@ -235,30 +356,45 @@ function parseCursor(text, expectedSignature) {
  *   readShard(shard) -> Promise<rows>   the store's bounded read; refused above max_rows_per_scan
  *   shardCount, pageSize, maxScanReads, maxRowsPerScan
  *   filters  (normalised),  bankChannel,  categories (enum order for the rotation)
- *   avoid    Set of uids inside the exposure window,  classes {missed:Set, seen:Set}
+ *   avoid    Set of uids inside the ABSOLUTE exposure window (answered there) — never served;
+ *   recent   Set of uids the caller merely SHOWN, plus recentOrder (Map uid -> age index, 0 = oldest)
+ *            and seed (per-session entropy). Both optional; absent = the pre-2026-12-09 walk exactly.
+ *   classes  {missed:Set, seen:Set} for the revision-first ordering
  *   cursor   {shard, ordinal} | null
- * @returns {object} { items, nextCursor, exhausted, reads, rowsRead, repeatPass, refusal }
+ * @returns {object} { items, repeatUids, nextCursor, exhausted, reads, rowsRead, heldBackRows, refusal }
  */
 async function selectPage(options = {}) {
   const {
     readShard, filters = null, bankChannel = null, categories = [],
-    avoid = new Set(), classes = { missed: new Set(), seen: new Set() }, cursor = null,
+    avoid = new Set(), recent = new Set(), recentOrder = null,
+    classes = { missed: new Set(), seen: new Set() }, cursor = null, seed = null,
     shardCount = 64, pageSize = 20, maxPageSize = 50, maxScanReads = 8, maxRowsPerScan = 200
   } = options;
   if (typeof readShard !== 'function') return { refusal: 'selection_transport_missing' };
   const size = Math.max(1, Math.min(Number(pageSize) || 1, Number(maxPageSize) || 50));
   const reads = { count: 0, rows: 0 };
-  const items = [];                 // { row, shard, index, repeat? }
-  const cache = new Map();          // shard -> { ordered, heldBack }, reused by the repeat pass
-  const held = [];                  // candidates refused by the avoidance gate, for the second pass only
+  const items = [];                 // fresh-tier selections: { row, shard, index }
+  const cache = new Map();          // shard -> { ordered, deferred, heldBack }
+  const held = [];                  // refused by the ABSOLUTE window — counted, never served
+  const deferredPool = [];          // shown-only candidates — the labelled last resort
   const visited = new Set();
-  let shard = cursor?.shard ?? 0;
-  let ordinal = cursor?.ordinal ?? 0;
-  if (shard >= shardCount) return { refusal: 'invalid_cursor' };
+  // The visit order is a pure function of (seed, shard_count), so resuming a cursor re-derives the
+  // identical sequence. Unseeded it is `0,1,2,…`, which is the walk every cursor in the wild was
+  // issued against.
+  const order = shardOrder(shardCount, seed);
+  const ageOf = recentOrder instanceof Map ? recentOrder : new Map(Array.from(recent || []).map((uid, i) => [uid, i]));
+  let pos = 0;
+  let ordinal = 0;
+  if (cursor) {
+    pos = order.indexOf(cursor.shard);
+    if (pos < 0) return { refusal: 'invalid_cursor' };
+    ordinal = cursor.ordinal;
+  }
+  let shard = order[pos];
 
-  const contextOf = (avoidSet) => ({ filters, bankChannel, categories, classes, avoid: avoidSet });
+  const contextOf = () => ({ filters, bankChannel, categories, classes, avoid, recent, seed });
 
-  while (items.length < size && reads.count < maxScanReads && visited.size < shardCount) {
+  while (items.length < size && reads.count < maxScanReads && visited.size < order.length) {
     if (!cache.has(shard)) {
       const rows = await readShard(shard);
       reads.count += 1;
@@ -275,58 +411,90 @@ async function selectPage(options = {}) {
         };
       }
       reads.rows += list.length;
-      cache.set(shard, orderShard(list, contextOf(avoid)));
+      cache.set(shard, orderShard(list, contextOf()));
     }
     visited.add(shard);
-    const { ordered, heldBack } = cache.get(shard);
+    const { ordered, deferred, heldBack } = cache.get(shard);
     for (let i = ordinal; i < ordered.length && items.length < size; i += 1) {
       items.push({ row: ordered[i].row, shard, index: i });
     }
     for (const entry of heldBack) {
       if (!held.some((h) => eq(h.row.id) === eq(entry.row.id))) held.push({ ...entry, shard });
     }
+    for (const entry of deferred) {
+      if (!deferredPool.some((d) => d.uid === entry.uid)) deferredPool.push({ ...entry, shard });
+    }
     ordinal = 0;
-    shard = (shard + 1) % shardCount;
+    pos = (pos + 1) % order.length;
+    shard = order[pos];
   }
 
-  /* NO SECOND PASS — the avoidance window is absolute (gate arm 6b names this defect).
+  /* THE ABSOLUTE WINDOW STILL HAS NO SECOND PASS (gate arm 6b names that defect), and nothing here
+   * reopens it: `held` is fed only from `orderShard`'s `heldBack`, which is only ever a uid the learner
+   * ANSWERED inside `avoid_minutes`, and a row cannot be in both buckets because `avoid` is tested
+   * first. A card the learner just answered is still unservable on this pass and on every later one.
    *
-   * This function used to finish a short page by re-serving `held`. But `held` is populated ONLY from
-   * `orderShard`'s `heldBack`, and a row enters `heldBack` exactly when its uid is inside the window — so
-   * the padding pass could fire on nothing else. It re-served the card the learner had just answered,
-   * which is what the contract forbids in words: "a uid the learner answered inside `avoid_minutes` is not
-   * a candidate at all" (docs/BIDDING-CONTENT-STORE-CONTRACT.md §6). Measured before the fix, a filtered
-   * pool of two cards answered one and got page 2 back as [other, just-answered].
+   * What is new is a DIFFERENT tier: `deferred` holds rows the caller only SHOWN (its recency ledger)
+   * that are outside the absolute window. They are skipped entirely while a fresh row is reachable — the
+   * page is built from `ordered` first, and only a short page consults them — and the one that wins is
+   * the LEAST recently shown, so an immediate repetition is still impossible. Before this tier existed
+   * the walk answered nothing at all and the browser walked past those same rows one GET at a time,
+   * which is the seven-round-trip start this change exists to remove (owner HAR 2026-12-09).
    *
-   * Nothing legitimately repeatable is lost. A row OUTSIDE the window never enters `held` at all — it
-   * stays in `ordered` and the fresh pass already reaches it (rank class 2), which is where a
-   * seen-and-answered card belongs. The pass was the bug, not a feature.
-   *
-   * A short page is now REPORTED with its cause — `exhausted` plus `heldBackRows`, the already-read rows
-   * the window refused. Every held row is in-window by construction, so that length IS the refused count.
-   * No extra read is issued, so the cost property that motivated the pass (a learner with nothing fresh
-   * left costs the same bounded scan as one with a full library) still holds. */
+   * The fallback is LABELLED, never hidden: `repeatUids` names the rows served from it and `exhausted`
+   * keeps its old meaning — the FRESH walk could not fill the page from what it was allowed to read — so
+   * a client can say "nothing new is left in what I could reach" without claiming the library is empty,
+   * and `deferredRows`/`heldBackRows` together name why. */
   const heldBackRows = held.length;
+  let repeats = [];
+  /* The fallback fires on an EMPTY fresh tier, never on a SHORT one. The difference is the whole point:
+   * a page of twenty that filled fifteen rows from the read budget is short because the BUDGET ran out,
+   * and padding it with already-shown cards would hand a learner their last five boards again while
+   * unseen content sits in shards this request was not allowed to read. An empty fresh tier is the only
+   * state where "nothing new is reachable" is the actual observation — and that is exactly the case the
+   * practice path (limit=1) lives in, where one row either arrives unseen or the window is genuinely
+   * covered by the caller's own ledger. */
+  if (items.length === 0 && deferredPool.length) {
+    const byAge = [...deferredPool].sort((a, b) => {
+      const age = (ageOf.get(a.uid) ?? -1) - (ageOf.get(b.uid) ?? -1);
+      return age !== 0 ? age : compareRows(a.rank, b.rank);
+    });
+    for (const entry of byAge) {
+      if (items.length >= size) break;
+      items.push({ row: entry.row, shard: entry.shard, index: -1 });
+      repeats.push(entry.uid);
+    }
+  }
 
-  const last = items[items.length - 1];
-  const atShardEnd = last ? last.index + 1 >= (cache.get(last.shard)?.ordered.length ?? 0) : false;
-  const nextShard = last ? (last.shard + 1) % shardCount : shard;
-  const nextCursor = items.length >= size
-    // The next request resumes one row after the last item served — or at the head of the following
-    // shard when this shard is spent, so a resumed page never re-offers the last card it saw.
-    ? buildCursor({ shard: atShardEnd ? nextShard : last.shard, ordinal: atShardEnd ? 0 : last.index + 1, signature: filterSignature(filters) })
+  const lastFresh = items.filter((entry) => entry.index >= 0).pop();
+  const freshServed = items.length - repeats.length;
+  const atShardEnd = lastFresh ? lastFresh.index + 1 >= (cache.get(lastFresh.shard)?.ordered.length ?? 0) : false;
+  const lastPos = lastFresh ? Math.max(0, order.indexOf(lastFresh.shard)) : pos;
+  const nextCursor = freshServed >= size
+    // The next request resumes one row after the last FRESH item served — or at the head of the next
+    // shard in this session's order when that shard is spent — so a resumed page never re-offers the
+    // last card it saw, and a page padded with repeats never advances the fresh walk past rows a later
+    // request could still serve as new.
+    ? buildCursor({
+        shard: atShardEnd ? order[(lastPos + 1) % order.length] : lastFresh.shard,
+        ordinal: atShardEnd ? 0 : lastFresh.index + 1,
+        signature: filterSignature(filters, seed)
+      })
     : null;
 
   return {
     items: items.map((entry) => entry.row),
+    repeatUids: repeats,
     heldBackRows,
+    deferredRows: deferredPool.length,
+    freshServed,
     nextCursor,
-    // `exhausted` means this walk could not fill the page from what it was allowed to read. It is
-    // reported, never hidden behind a short page that looks like the end of the library — and never
-    // cured by re-serving a row the window refused.
-    exhausted: items.length < size,
-    allShardsVisited: visited.size >= shardCount,
-    scanStoppedByReads: reads.count >= maxScanReads && items.length < size,
+    // `exhausted` means this walk could not fill the page from FRESH content inside the read budget. It
+    // is reported, never hidden behind a short page that looks like the end of the library — and never
+    // cured by re-serving a row the absolute window refused.
+    exhausted: freshServed < size,
+    allShardsVisited: visited.size >= order.length,
+    scanStoppedByReads: reads.count >= maxScanReads && freshServed < size,
     reads: reads.count,
     rowsRead: reads.rows
   };
@@ -335,5 +503,6 @@ async function selectPage(options = {}) {
 module.exports = {
   SERVABLE_QUESTION_STATUSES, SERVABLE_BANK_CHANNELS,
   isServable, normaliseFilters, rowMatchesFilters, rankOf, orderShard,
-  buildCursor, parseCursor, filterSignature, selectPage, shardOf
+  buildCursor, parseCursor, filterSignature, selectPage, shardOf,
+  fnv1a, normaliseSeed, normaliseRecent, shuffleKeyOf, shardOrder
 };

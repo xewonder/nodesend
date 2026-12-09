@@ -32,7 +32,7 @@
 const Router = require('express');
 const crypto = require('node:crypto');
 const { BIDDING_GATEWAY_REFUSAL } = require('../ncb/biddingTables.js');
-const { normaliseFilters, filterSignature, parseCursor } = require('./biddingSelection.js');
+const { normaliseFilters, filterSignature, parseCursor, normaliseSeed, normaliseRecent } = require('./biddingSelection.js');
 const { canonical } = require('./biddingSchema.js');
 const { toBiddingVendorUtc } = require('./biddingTimestamp.js');
 
@@ -44,8 +44,14 @@ const BOUNDED_INT = /^[0-9]{1,4}$/;
 /** Positive field allow-lists. Anything outside the named set is refused, by name. */
 const BIDDING_BODY_FIELDS = Object.freeze({
   // Player reads. `cursor` is opaque; `limit` is bounded and clamped, never a window size the caller picks.
-  session: { query: ['category', 'difficulty', 'bidding_system', 'convention_card', 'bank_version', 'limit', 'cursor', 'avoid_minutes'], body: [] },
-  questionIndex: { query: ['category', 'difficulty', 'bidding_system', 'convention_card', 'limit', 'cursor'], body: [] },
+  // `seed` and `recent` (2026-12-09 owner P0) are SELECTION INPUTS, not identity: a seed is an opaque
+  // per-session token that reorders the already-filtered pool, and `recent` is the caller's bounded list
+  // of uids it has already SHOWN. Neither names a user, a verdict, an owner or a content state, so
+  // neither widens what a player may read — the exposure gate and the filter enumerations are applied
+  // before either is consulted. `banks/:bankVersion/questions` deliberately does NOT accept them: a
+  // selection parameter that was read and ignored would read as honoured, so it is refused by name.
+  session: { query: ['category', 'difficulty', 'bidding_system', 'convention_card', 'bank_version', 'limit', 'cursor', 'avoid_minutes', 'seed', 'recent'], body: [] },
+  questionIndex: { query: ['category', 'difficulty', 'bidding_system', 'convention_card', 'limit', 'cursor', 'seed', 'recent'], body: [] },
   question: { query: ['revision', 'bank_version'], body: [] },
   bankQuestions: { query: ['category', 'difficulty', 'bidding_system', 'convention_card', 'limit', 'cursor'], body: [] },
   progress: { query: [], body: [] },
@@ -212,10 +218,20 @@ function createBiddingRouter({ store = null, service = null, authenticate, env =
       if (!/^\d{1,5}$/.test(eq(req.query.avoid_minutes))) { res.status(400).json({ error: 'bad_request', detail: 'avoid_minutes must be a digit string; it is clamped to one day' }); return null; }
       avoidMinutes = Math.min(Number(req.query.avoid_minutes), 24 * 60);   // a window may be widened, not unbounded
     }
-    const parsed = parseCursor(req.query?.cursor, filterSignature(normalised.filters));
+    // Selection entropy and recency (owner P0 2026-12-09). A malformed seed is a malformed REQUEST and is
+    // refused by name; a long recent LIST is clamped at the newest entries and the cut is reported in the
+    // response, because refusing would turn the learner's own history into an outage.
+    const seeded = normaliseSeed(req.query?.seed);
+    if (seeded.error) { res.status(400).json({ error: seeded.error, detail: 'seed must be an opaque token of 1-32 characters from [A-Za-z0-9_-]' }); return null; }
+    const recents = normaliseRecent(req.query?.recent, store.limits.recent_list_max);
+    const parsed = parseCursor(req.query?.cursor, filterSignature(normalised.filters, seeded.seed));
     if (parsed.error === 'invalid_cursor') { res.status(400).json({ error: 'invalid_cursor', detail: 'the page cursor is not one this selection issued' }); return null; }
-    if (parsed.error === 'cursor_filter_mismatch') { res.status(400).json({ error: 'cursor_filter_mismatch', detail: 'the page cursor belongs to a different filter set; resuming it would mix two selections' }); return null; }
-    return { filters: normalised.filters, bankVersion: normalised.bankVersion || null, limit, avoidMinutes, cursor: parsed.cursor };
+    if (parsed.error === 'cursor_filter_mismatch') { res.status(400).json({ error: 'cursor_filter_mismatch', detail: 'the page cursor belongs to a different filter set or seed; resuming it would mix two selections' }); return null; }
+    return {
+      filters: normalised.filters, bankVersion: normalised.bankVersion || null, limit, avoidMinutes,
+      cursor: parsed.cursor, seed: seeded.seed, recent: recents.uids,
+      recentReport: { malformed: recents.malformed, dropped: recents.dropped }
+    };
   }
 
   const schemaEnums = () => ENUMS;

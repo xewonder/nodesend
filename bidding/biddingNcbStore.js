@@ -246,7 +246,7 @@ function createBiddingNcbStore({ client, schema, now = Date.now }) {
    * `items` are CARD SUMMARIES (see docs/BIDDING-CONTENT-STORE-CONTRACT.md §3): enough to render the
    * deal and the prompt shell, never the whole library and never the bands of a card nobody opened yet.
    */
-  async function selectQuestions(ownerId, { filters = {}, cursor = null, limit = L.page_size, bankVersion = null, avoidMinutes = 45, materialise = true } = {}) {
+  async function selectQuestions(ownerId, { filters = {}, cursor = null, limit = L.page_size, bankVersion = null, avoidMinutes = 45, materialise = true, seed = null, recent = null, recentReport = null } = {}) {
     const bank = await publishedBank({ bankVersion, bankUid: null });
     if (bank?.unavailable) return { unavailable: true, reason: bank.reason, detail: bank.detail };
     if (!bank.bank) return { refusal: 'bidding_no_published_bank', detail: 'no channel=published bank is configured for this content store' };
@@ -254,6 +254,13 @@ function createBiddingNcbStore({ client, schema, now = Date.now }) {
     const size = Math.max(1, Math.min(Number(limit) || L.page_size, L.max_page_size));
     const context = await selectionContext(ownerId, { avoidMinutes });
     if (context?.unavailable) return { unavailable: true, reason: context.reason, detail: context.detail };
+
+    // The caller's recently-shown list is a TIER, never a gate, and it is consulted only after the
+    // absolute exposure window: a uid the learner ANSWERED inside `avoidMinutes` stays unservable however
+    // long the list is, so a client cannot buy a repeat of the card it just answered by naming it here.
+    const recentList = Array.isArray(recent) ? recent : [];
+    const recentSet = new Set(recentList);
+    const recentOrder = new Map(recentList.map((uid, index) => [uid, index]));   // 0 = shown longest ago
 
     const page = await selectPage({
       readShard: makeShardReader(bank.bank.id),
@@ -264,6 +271,7 @@ function createBiddingNcbStore({ client, schema, now = Date.now }) {
         : null),
       bankChannel: 'published', categories: schema.enumerations.categories,
       avoid: context.avoid, classes: { missed: context.missed, seen: context.seen },
+      seed, recent: recentSet, recentOrder,
       shardCount: L.shard_count, pageSize: size, maxPageSize: L.max_page_size,
       maxScanReads: L.max_scan_reads, maxRowsPerScan: L.max_rows_per_scan
     });
@@ -272,11 +280,13 @@ function createBiddingNcbStore({ client, schema, now = Date.now }) {
         ? { badRequest: page.refusal }
         : { unavailable: true, reason: page.refusal, detail: page.detail };
     }
+    const repeatUids = new Set(page.repeatUids || []);
 
     const items = [];
     const contentErrors = [];
     for (const row of page.items) {
       const summary = summarise(row, bank.bank);
+      if (repeatUids.has(eq(summary.question_uid))) summary.repeat = true;
       if (materialise) {
         const decisions = await decisionsFor(row, summary);
         if (decisions?.unavailable) return { unavailable: true, reason: decisions.reason };
@@ -294,11 +304,27 @@ function createBiddingNcbStore({ client, schema, now = Date.now }) {
       page: {
         size, exhausted: page.exhausted, heldBackRows: page.heldBackRows,
         reads: page.reads, rowsRead: page.rowsRead,
-        scanCeiling: schema.scanCeiling
+        scanCeiling: schema.scanCeiling,
+        // Which of the two very different "nothing fresh" facts this is: the bounded window ran out of
+        // reads while unread shards remained, or the walk really did see every shard. A client that
+        // conflates them is the false-exhaustion defect the owner reported on 2026-12-09 — a learner
+        // told the library is spent when the selection merely stopped where its read budget stopped.
+        windowSpent: page.scanStoppedByReads === true && page.allShardsVisited !== true,
+        poolSeenEntirely: page.allShardsVisited === true,
+        deferredRows: page.deferredRows ?? 0,
+        repeatServed: page.repeatUids?.length ?? 0
       },
       selection: {
         avoided: [...context.avoid].length, dueForRevision: [...context.missed].length,
-        seenCount: [...context.seen].length, recentAttempts: context.recentCount
+        seenCount: [...context.seen].length, recentAttempts: context.recentCount,
+        // What this selection actually consulted, named so a client can tell "the relay honoured my
+        // list" from "the relay is an older build that ignored it" — the difference that decides whether
+        // the caller still needs its own cursor-hopping fallback.
+        seedHonoured: Boolean(seed), recentHonoured: recentSet.size > 0,
+        recentConsulted: recentSet.size, recentDeferredRows: page.deferredRows ?? 0,
+        recentHeldBackRows: page.heldBackRows ?? 0, repeatServed: page.repeatUids?.length ?? 0,
+        recentMalformed: recentReport?.malformed ?? 0, recentDropped: recentReport?.dropped ?? 0,
+        freshServed: page.freshServed ?? items.length
       },
       bank: { bankUid: bank.bank.bankUid, bankVersion: bank.bank.bankVersion, contentDigest: bank.bank.contentDigest }
     };

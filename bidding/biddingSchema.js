@@ -51,6 +51,11 @@ const DEFAULT_LIMITS = Object.freeze({
   shard_count: 64,
   max_rows_per_scan: 200,
   recent_window: 200,
+  // How many recently-SHOWN uids one selection consults. The client's recency ledger is smaller than
+  // this by construction (`practiceRecency` MAX_LEDGER 60 / AVOID_RECENT 24), so a normal request is
+  // never clamped; the ceiling exists so a caller cannot widen the exclusion list into an unbounded
+  // query string. Oversize is clamped at the newest entries and REPORTED (`selection.recentDropped`).
+  recent_list_max: 60,
   max_attempts_per_owner: 50000
 });
 
@@ -162,7 +167,8 @@ function readBiddingSchemaConfig(env = {}) {
   const limits = { ...DEFAULT_LIMITS, ...(parsed.limits ?? {}) };
   const boundChecks = [
     ['page_size', 1, 50], ['max_page_size', 1, 200], ['max_scan_reads', 1, 32],
-    ['shard_count', 4, 1024], ['max_rows_per_scan', 10, 1000], ['recent_window', 10, 2000]
+    ['shard_count', 4, 1024], ['max_rows_per_scan', 10, 1000], ['recent_window', 10, 2000],
+    ['recent_list_max', 1, 200]
   ];
   for (const [key, min, max] of boundChecks) {
     const value = Number(limits[key]);
