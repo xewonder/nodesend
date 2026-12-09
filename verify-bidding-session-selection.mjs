@@ -182,18 +182,22 @@ function questionRows(schema, bankId, index, { status = 'validated', difficulty,
 
 /** The filter combinations the client actually asks for, evenly represented. A bank that left one combo
  *  sparse would make a bounded 8-shard walk return nothing for it — a fixture artefact that reads exactly
- *  like the production case worth measuring, so the fixture is explicit instead: 96 combos, and a total
+ *  like the production case worth measuring, so the fixture is explicit instead: 48 combos, and a total
  *  near the live bank's size (4,151 published questions at the 2026-12-09 measurement) so rows-per-shard
- *  and therefore the walk's hit rate are production-shaped rather than 1/8 of it. */
+ *  and therefore the walk's hit rate are production-shaped rather than 1/8 of it.
+ *
+ *  Every row requires NO convention card. That is deliberate, not an omission: a row that requires one is
+ *  withheld by the CLIENT's own layer-1 admission when the profile does not play that agreement, and a
+ *  bank where half the rows are withholdable turns a warm/buffer read into a rejection — which measures
+ *  the client's admission rule (already covered by W5/W5b on the Greta side), not the selection. Card
+ *  filtering is graded here through the relay's own filter arms (S1, and 5d in verify-bidding-store). */
 const COMBOS = [];
 for (const category of ENUMS.categories) {
   for (const difficulty of ENUMS.difficulties) {
-    for (const system of ENUMS.bidding_systems) {
-      for (const card of ['none', 'negative_doubles']) COMBOS.push({ category, difficulty, system, card });
-    }
+    for (const system of ENUMS.bidding_systems) COMBOS.push({ category, difficulty, system, card: 'none' });
   }
 }
-const BANK_ROWS = COMBOS.length * 42;
+const BANK_ROWS = COMBOS.length * 84;
 
 const SCHEMA_JSON = {
   tables: {
