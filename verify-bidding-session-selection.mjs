@@ -182,7 +182,9 @@ function questionRows(schema, bankId, index, { status = 'validated', difficulty,
 
 /** The filter combinations the client actually asks for, evenly represented. A bank that left one combo
  *  sparse would make a bounded 8-shard walk return nothing for it — a fixture artefact that reads exactly
- *  like the production case worth measuring, so the fixture is explicit instead: 96 combos × 12 rows. */
+ *  like the production case worth measuring, so the fixture is explicit instead: 96 combos, and a total
+ *  near the live bank's size (4,151 published questions at the 2026-12-09 measurement) so rows-per-shard
+ *  and therefore the walk's hit rate are production-shaped rather than 1/8 of it. */
 const COMBOS = [];
 for (const category of ENUMS.categories) {
   for (const difficulty of ENUMS.difficulties) {
@@ -191,7 +193,7 @@ for (const category of ENUMS.categories) {
     }
   }
 }
-const BANK_ROWS = COMBOS.length * 12;
+const BANK_ROWS = COMBOS.length * 42;
 
 const SCHEMA_JSON = {
   tables: {
@@ -505,7 +507,10 @@ await arm('S13', 'a malformed seed is a named 400; a non-uid token inside `recen
 
 await arm('S14', 'an over-long ledger is CLAMPED at the newest entries and the cut is reported, never silently honoured', async () => {
   const pool = (await narrow.call('GET', '/__lab/state')).json.pool;
-  const long = pool.map((r) => r.uid);
+  // Forty names against a ceiling of eight. Not the whole bank: a 4,000-uid query string is a 48 KB URL,
+  // which the transport refuses before the route ever sees it — a real limit worth stating, and the
+  // reason the client trims to `RECENT_WIRE_LIMIT` (60) rather than shipping its entire ledger.
+  const long = pool.slice(0, 40).map((r) => r.uid);
   const res = await narrow.call('GET', `/bidding/session?limit=1&seed=sess-5&${RECENT(long)}`, { session: 'learner_a' });
   const sel = res.json?.data?.selection || {};
   const lastEight = long.slice(-8);
