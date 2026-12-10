@@ -219,6 +219,17 @@ function rowMatchesFilters(row, filters) {
     const held = String(row?.categories_csv ?? '').split(',').map(canonical).filter(Boolean);
     if (!filters.categories.some((c) => held.includes(c))) return false;
   }
+  /* REVIEW PILOT (owner-only, 2026-12-10). A pilot read is pinned to ONE revision of the ACTIVE row,
+   * so it is gated here rather than left to ordering. This is also the only place in the selection that
+   * looks at `active_slot`: `isServable` tests status and bank channel alone, and `compareRows` breaks a
+   * same-uid tie on revision ASCENDING, so without this gate a retired revision left at
+   * status='validated' outranks the revision the pointer names. Normal reads are untouched — `filters.pilot`
+   * is only ever set by the owner-authorised pilot route. */
+  if (filters.pilot) {
+    if (Number(row?.revision) !== Number(filters.pilot.revision)) return false;
+    const uid = eq(row?.question_uid);
+    if (uid === '' || eq(row?.active_slot) !== uid) return false;
+  }
   return true;
 }
 
@@ -322,7 +333,11 @@ function filterSignature(filters, seed = null) {
   const f = filters || { difficulties: [], categories: [], biddingSystems: [], conventionCards: [] };
   const base = [f.difficulties.join('.'), f.categories.join('.'), f.biddingSystems.join('.'), f.conventionCards.join('.')]
     .map(b64url).join('|');
-  return seed ? `${base}|${b64url(`seed:${seed}`)}` : base;
+  /* The pilot marker joins the signature so a cursor issued for a pilot walk can never resume a normal
+     walk, or the reverse. Absent `filters.pilot` the string is byte-for-byte what it was before, so every
+     cursor a learner already holds still resumes. */
+  const scoped = f.pilot ? `${base}|${b64url(`pilot:${f.pilot.revision}`)}` : base;
+  return seed ? `${scoped}|${b64url(`seed:${seed}`)}` : scoped;
 }
 
 function buildCursor({ shard, ordinal, signature }) {

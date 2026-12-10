@@ -330,7 +330,11 @@ function createBiddingNcbStore({ client, schema, now = Date.now }) {
         recentMalformed: recentReport?.malformed ?? 0, recentDropped: recentReport?.dropped ?? 0,
         freshServed: page.freshServed ?? items.length
       },
-      bank: { bankUid: bank.bank.bankUid, bankVersion: bank.bank.bankVersion, contentDigest: bank.bank.contentDigest }
+      bank: { bankUid: bank.bank.bankUid, bankVersion: bank.bank.bankVersion, contentDigest: bank.bank.contentDigest },
+      /* Echoed only for an owner-authorised pilot read, so the client can tell "the relay pinned the
+         revision I asked for" from "an older relay ignored the parameter" — the same capability-answer
+         discipline `selection.seedHonoured` / `recentHonoured` already follow. Never present otherwise. */
+      ...(filters?.pilot ? { pilot: { active: true, revision: Number(filters.pilot.revision), bankVersion: bank.bank.bankVersion } } : {})
     };
   }
 

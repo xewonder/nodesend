@@ -50,7 +50,7 @@ const BIDDING_BODY_FIELDS = Object.freeze({
   // neither widens what a player may read — the exposure gate and the filter enumerations are applied
   // before either is consulted. `banks/:bankVersion/questions` deliberately does NOT accept them: a
   // selection parameter that was read and ignored would read as honoured, so it is refused by name.
-  session: { query: ['category', 'difficulty', 'bidding_system', 'convention_card', 'bank_version', 'limit', 'cursor', 'avoid_minutes', 'seed', 'recent'], body: [] },
+  session: { query: ['category', 'difficulty', 'bidding_system', 'convention_card', 'bank_version', 'limit', 'cursor', 'avoid_minutes', 'seed', 'recent', 'review_pilot'], body: [] },
   questionIndex: { query: ['category', 'difficulty', 'bidding_system', 'convention_card', 'limit', 'cursor', 'seed', 'recent'], body: [] },
   question: { query: ['revision', 'bank_version'], body: [] },
   bankQuestions: { query: ['category', 'difficulty', 'bidding_system', 'convention_card', 'limit', 'cursor'], body: [] },
@@ -115,8 +115,64 @@ function serviceTokenOk(provided, configured) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function unavailable(res, reason, detail) {
-  return res.status(503).json({
+/* ── REVIEW PILOT authorization (owner-only, 2026-12-10) ─────────────────────
+ *
+ * The pilot serves ONE revision of a small set of corrected boards so the owner can review them
+ * before anything changes for learners. That is a content-authority read, not a player read, so it is
+ * gated on identity HERE: hiding the control in the UI would be the whole vulnerability, because the
+ * route — not the button — is what answers.
+ *
+ * Who the owner is comes from deployment config and never from the request:
+ *   1. `BIDDING_PILOT_OWNER_ID` — a comma-separated list of authenticated user ids; else
+ *   2. the bank's configured application owner, `schema.bank.owner_user_id`.
+ * Neither being configured is a NAMED refusal, mirroring how `BIDDING_SERVICE_TOKEN` refuses rather
+ * than opening content writes to whoever asks. The id compared is the one `authenticate` already put
+ * in the validated session; no caller-supplied id, role or verdict is consulted.
+ *
+ * `BIDDING_PILOT_REVISION` pins which revision the pilot reads (default 3). A malformed value is a
+ * named 503, not a silent fallback to a different revision's content. */
+const PILOT_CATEGORY = 'full_auction';
+
+function reviewPilotConfig({ env = {}, schema = null } = {}) {
+  const configured = eq(env.BIDDING_PILOT_OWNER_ID).split(',').map((v) => v.trim()).filter(Boolean);
+  const ownerIds = configured.length ? configured : (() => {
+    const bankOwner = eq(schema?.bank?.owner_user_id);
+    return bankOwner === '' ? [] : [bankOwner];
+  })();
+  const revRaw = eq(env.BIDDING_PILOT_REVISION);
+  const revision = revRaw === '' ? 3 : (/^[1-9][0-9]{0,5}$/.test(revRaw) ? Number(revRaw) : null);
+  return { ownerIds, source: configured.length ? 'env' : (ownerIds.length ? 'bank_owner' : 'none'), revision };
+}
+
+function reviewPilotAuthorized({ ownerId, env = {}, schema = null } = {}) {
+  const cfg = reviewPilotConfig({ env, schema });
+  if (cfg.revision === null) {
+    return { authorized: false, status: 503, source: cfg.source, error: 'bidding_review_pilot_unconfigured',
+      detail: 'BIDDING_PILOT_REVISION is not a positive integer; the pilot was not decided against some other revision' };
+  }
+  if (!cfg.ownerIds.length) {
+    return { authorized: false, status: 503, source: cfg.source, error: 'bidding_review_pilot_unconfigured',
+      detail: 'BIDDING_PILOT_OWNER_ID is not set and the schema names no bank owner_user_id; the owner pilot review is refused rather than open to any session' };
+  }
+  const id = eq(ownerId);
+  if (id === '' || !cfg.ownerIds.includes(id)) {
+    return { authorized: false, status: 403, source: cfg.source, error: 'bidding_review_pilot_requires_owner',
+      detail: 'the pilot review serves pre-release corrected boards and is restricted to the configured owner identity; this session is not it' };
+  }
+  return { authorized: true, status: 200, source: cfg.source, revision: cfg.revision };
+}
+
+/** Truthy parsing that refuses to guess: only `1`, `true`, `yes`, `on` (any case) turn the mode on.
+ *  Any other non-empty value is a malformed request, so it is refused by name rather than read as off —
+ *  a silently-ignored `review_pilot=ture` would look like the pilot working and serve normal content. */
+function parseReviewPilotFlag(raw) {
+  const v = eq(raw).toLowerCase();
+  if (v === '') return { requested: false, error: null };
+  if (['1', 'true', 'yes', 'on'].includes(v)) return { requested: true, error: null };
+  return { requested: false, error: 'review_pilot must be 1, true, yes or on' };
+}
+
+function unavailable(res, reason, detail) {  return res.status(503).json({
     error: 'bidding_storage_unavailable',
     detail: `the bidding content store could not be consulted (${reason}); nothing was written and nothing was assumed${detail ? `: ${String(detail).slice(0, 200)}` : ''}`,
     gatewayNote: BIDDING_GATEWAY_REFUSAL
@@ -195,7 +251,7 @@ function createBiddingRouter({ store = null, service = null, authenticate, env =
 
   // ── shared request parsing ────────────────────────────────────────────────
 
-  function readSelectionRequest(req, res) {
+  function readSelectionRequest(req, res, ownerId = '') {
     const normalised = normaliseFilters({
       category: req.query?.category, difficulty: req.query?.difficulty,
       bidding_system: req.query?.bidding_system, convention_card: req.query?.convention_card,
@@ -224,13 +280,37 @@ function createBiddingRouter({ store = null, service = null, authenticate, env =
     const seeded = normaliseSeed(req.query?.seed);
     if (seeded.error) { res.status(400).json({ error: seeded.error, detail: 'seed must be an opaque token of 1-32 characters from [A-Za-z0-9_-]' }); return null; }
     const recents = normaliseRecent(req.query?.recent, store.limits.recent_list_max);
+    /* REVIEW PILOT (owner-only) is resolved BEFORE the cursor is checked, because the pilot marker is
+       part of the filter signature: a cursor minted for a normal walk must not resume a pilot walk, or
+       page 2 of a review would silently be answered from the learner pool. */
+    let reviewPilot = null;
+    const pilotFlag = parseReviewPilotFlag(req.query?.review_pilot);
+    if (pilotFlag.error) { res.status(400).json({ error: 'bad_request', detail: pilotFlag.error }); return null; }
+    let pilotBankVersion = null;
+    if (pilotFlag.requested) {
+      const authz = reviewPilotAuthorized({ ownerId, env, schema });
+      if (!authz.authorized) {
+        res.status(authz.status).json({
+          error: authz.error, detail: authz.detail,
+          ...(authz.status === 503 ? { gatewayNote: BIDDING_GATEWAY_REFUSAL } : {})
+        });
+        return null;
+      }
+      // Pinned SERVER-SIDE: category, revision and bank are not caller-chosen, so naming a different
+      // category alongside review_pilot cannot widen what the pilot reads.
+      normalised.filters.categories = [PILOT_CATEGORY];
+      normalised.filters.pilot = { revision: authz.revision };
+      pilotBankVersion = eq(env.BIDDING_PILOT_BANK_VERSION) || null;
+      reviewPilot = { revision: authz.revision, category: PILOT_CATEGORY, ownerSource: authz.source };
+    }
     const parsed = parseCursor(req.query?.cursor, filterSignature(normalised.filters, seeded.seed));
     if (parsed.error === 'invalid_cursor') { res.status(400).json({ error: 'invalid_cursor', detail: 'the page cursor is not one this selection issued' }); return null; }
     if (parsed.error === 'cursor_filter_mismatch') { res.status(400).json({ error: 'cursor_filter_mismatch', detail: 'the page cursor belongs to a different filter set or seed; resuming it would mix two selections' }); return null; }
     return {
-      filters: normalised.filters, bankVersion: normalised.bankVersion || null, limit, avoidMinutes,
+      filters: normalised.filters, bankVersion: pilotBankVersion || normalised.bankVersion || null, limit, avoidMinutes,
       cursor: parsed.cursor, seed: seeded.seed, recent: recents.uids,
-      recentReport: { malformed: recents.malformed, dropped: recents.dropped }
+      recentReport: { malformed: recents.malformed, dropped: recents.dropped },
+      reviewPilot
     };
   }
 
@@ -240,7 +320,7 @@ function createBiddingRouter({ store = null, service = null, authenticate, env =
 
   // READ CONTRACT 1 — select-by-filters, bounded, exposure-gated, avoidance-aware, revision-first.
   router.get('/bidding/session', (req, res) => playerGuard('session', req, res, async (ownerId) => {
-    const request = readSelectionRequest(req, res);
+    const request = readSelectionRequest(req, res, ownerId);
     if (!request) return undefined;
     const page = await store.selectQuestions(ownerId, { ...request, materialise: true });
     if (page.unavailable) return unavailable(res, page.reason, page.detail);
@@ -251,7 +331,7 @@ function createBiddingRouter({ store = null, service = null, authenticate, env =
 
   // The same selection without the card bodies — the index a client can prefetch against.
   router.get('/bidding/questions', (req, res) => playerGuard('questionIndex', req, res, async (ownerId) => {
-    const request = readSelectionRequest(req, res);
+    const request = readSelectionRequest(req, res, ownerId);
     if (!request) return undefined;
     const page = await store.selectQuestions(ownerId, { ...request, materialise: false });
     if (page.unavailable) return unavailable(res, page.reason, page.detail);
@@ -282,7 +362,7 @@ function createBiddingRouter({ store = null, service = null, authenticate, env =
   router.get('/bidding/banks/:bankVersion/questions', (req, res) => playerGuard('bankQuestions', req, res, async (ownerId) => {
     const bankVersion = eq(req.params.bankVersion);
     if (!/^[A-Za-z0-9._-]{1,32}$/.test(bankVersion)) return res.status(400).json({ error: 'bad_request', detail: 'bankVersion is invalid' });
-    const request = readSelectionRequest(req, res);
+    const request = readSelectionRequest(req, res, ownerId);
     if (!request) return undefined;
     const listing = await store.listByBankVersion({ ...request, bankVersion });
     if (listing.unavailable) return unavailable(res, listing.reason, listing.detail);
@@ -385,4 +465,4 @@ function createBiddingRouter({ store = null, service = null, authenticate, env =
   return router;
 }
 
-module.exports = { createBiddingRouter, BIDDING_ROUTES, BIDDING_BODY_FIELDS, validateShape, serviceTokenOk, canonical };
+module.exports = { createBiddingRouter, BIDDING_ROUTES, BIDDING_BODY_FIELDS, validateShape, serviceTokenOk, canonical, reviewPilotAuthorized, reviewPilotConfig, parseReviewPilotFlag, PILOT_CATEGORY };
