@@ -182,6 +182,12 @@ function createBiddingContentService({ store, schema, now = Date.now }) {
       // activated only after the row it supersedes has released the slot. Inserting an active second
       // revision is not a race the design may lose politely: it is a constraint violation.
       [QC.activeSlot]: activeSlot, [QC.status]: canonical(item.status) || 'draft',
+      /* A row created ACTIVE is live content, so it carries its own publication stamp at creation; a row
+         created INACTIVE (a correction awaiting the pointer swap) stays unstamped and is stamped when it
+         is activated. Without this the import path produced live rows with an empty `published_at`, and
+         the read-side rule that requires a publication timestamp would refuse content this very relay
+         published — found by the 2026-12-10 P0 audit when arm 10 of verify-bidding-store crashed. */
+      [QC.publishedAt]: activeSlot ? toBiddingVendorUtc(new Date(now())) : null,
       // E4 (errata): the vocabulary token, verbatim. Nothing here coerces difficulty to a number, so the
       // column cannot become a second authority for the frontend's `PRACTICE_DIFFICULTIES` list.
       [QC.difficulty]: canonical(item.meta?.difficulty),

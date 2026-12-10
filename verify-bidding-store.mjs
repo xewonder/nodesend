@@ -1327,15 +1327,32 @@ const SCHEMA_TEMPLATE = (over = {}) => JSON.stringify({
   });
 
   console.log('\n===== 15 · SELECTOR UNIT CLAIMS (pure, no transport) =====');
+  /* PRODUCTION-SHAPED question row. A row the published bank actually serves carries
+     `active_slot = question_uid`, a `published_at` stamp and no `withdrawn_at` — all three read off
+     a live NCB row on 2026-12-10 (fa-bm-000001@2: published_at 2026-12-06T22:03:54Z, active_slot set to
+     its own uid). The shorthand rows these arms used omitted them, which is a state that cannot exist
+     in a published bank: under the 2026-12-10 active-revision gate they were refused for the WRONG
+     reason, so 15c and 15e in particular would go on passing while proving nothing. The real shape
+     restores each arm's claim, and section 17 proves the retired shape is refused on purpose. */
+  const liveRow = (o) => ({
+    bank_id: 'bm-sayc-20261206-v2', bidding_system: 'sayc', convention_card: 'none',
+    withdrawn_at: null, published_at: '2026-12-06T22:03:54.000Z',
+    ...o, active_slot: o.active_slot === undefined ? o.question_uid : o.active_slot
+  });
   arm('15a', 'normaliseFilters rejects an unknown difficulty by name', () =>
     selection.normaliseFilters({ difficulty: 9 }, ENUMS).ok === false);
   arm('15b', 'an empty avoidance set leaves every servable row a candidate', () => {
-    const rows = [{ id: '1', question_uid: 'x', status: 'validated', difficulty: 1, categories_csv: 'opening', revision: 1, convention_card: 'none' }];
-    return selection.orderShard(rows, { bankChannel: 'published', filters: null, avoid: new Set(), classes: {} }).ordered.length === 1;
+    const rows = [liveRow({ id: '1', question_uid: 'x', status: 'validated', difficulty: 'easy', categories_csv: 'opening', revision: 1 })];
+    const out = selection.orderShard(rows, { bankChannel: 'published', filters: null, avoid: new Set(), classes: {} });
+    return out.ordered.length === 1 && out.gateRejected === 0 ? true : JSON.stringify({ ordered: out.ordered.length, rejected: out.gateRejected });
   });
   arm('15c', 'a draft row is dropped even when the bank is published', () => {
-    const rows = [{ id: '1', question_uid: 'x', status: 'draft', difficulty: 1, categories_csv: 'opening', revision: 1 }];
-    return selection.orderShard(rows, { bankChannel: 'published', filters: null, avoid: new Set(), classes: {} }).ordered.length === 0;
+    // Live-shaped in every OTHER respect, so the row is refused because it is a DRAFT and not because a
+    // column happened to be missing from the fixture.
+    const rows = [liveRow({ id: '1', question_uid: 'x', status: 'draft', difficulty: 'easy', categories_csv: 'opening', revision: 1 })];
+    const out = selection.orderShard(rows, { bankChannel: 'published', filters: null, avoid: new Set(), classes: {} });
+    return out.ordered.length === 0 && (out.gateReasons[0] || '').includes('not validated')
+      ? true : JSON.stringify(out.gateReasons);
   });
   arm('15d', 'isServable refuses every non-validated status and every non-published channel', () =>
     selection.isServable({ status: 'validated' }, 'withdrawn') === false
@@ -1343,33 +1360,34 @@ const SCHEMA_TEMPLATE = (over = {}) => JSON.stringify({
     && selection.isServable({ status: 'needs_review' }, 'published') === false
     && selection.isServable({ status: 'draft' }, 'published') === false);
   arm('15e', 'ordering is content-stable: the same rows in a different input order rank identically', () => {
-    const rows = [1, 2, 3].map((n) => ({ id: String(n), question_uid: `bp-${n}`, status: 'validated', difficulty: 1, categories_csv: 'opening', revision: 1 }));
+    const rows = [1, 2, 3].map((n) => liveRow({ id: String(n), question_uid: `bp-${n}`, status: 'validated', difficulty: 'easy', categories_csv: 'opening', revision: 1 }));
     const a = selection.orderShard(rows, { bankChannel: 'published', filters: null, avoid: new Set(), classes: {} }).ordered.map((e) => e.row.question_uid);
     const b = selection.orderShard(rows.slice().reverse(), { bankChannel: 'published', filters: null, avoid: new Set(), classes: {} }).ordered.map((e) => e.row.question_uid);
-    return a.join() === b.join() ? true : `${a.join()} vs ${b.join()}`;
+    // all three must survive the gate, or the comparison is vacuous (empty equals empty)
+    return a.length === 3 && a.join() === b.join() ? true : `a=${a.join()} b=${b.join()}`;
   });
   arm('15f', 'a missed uid sorts ahead of a never-seen one (revision first)', () => {
     const rows = [
-      { id: '1', question_uid: 'fresh', status: 'validated', difficulty: 1, categories_csv: 'opening', revision: 1 },
-      { id: '2', question_uid: 'missed', status: 'validated', difficulty: 1, categories_csv: 'opening', revision: 1 }
+      liveRow({ id: '1', question_uid: 'fresh', status: 'validated', difficulty: 'easy', categories_csv: 'opening', revision: 1 }),
+      liveRow({ id: '2', question_uid: 'missed', status: 'validated', difficulty: 'easy', categories_csv: 'opening', revision: 1 })
     ];
     const out = selection.orderShard(rows, { bankChannel: 'published', filters: null, avoid: new Set(), classes: { missed: new Set(['missed']), seen: new Set() } }).ordered.map((e) => e.row.question_uid);
     return out[0] === 'missed' ? true : out.join();
   });
   arm('15g', 'the avoidance gate holds even for a missed question inside the window', () => {
-    const rows = [{ id: '1', question_uid: 'missed', status: 'validated', difficulty: 1, categories_csv: 'opening', revision: 1 }];
+    const rows = [liveRow({ id: '1', question_uid: 'missed', status: 'validated', difficulty: 'easy', categories_csv: 'opening', revision: 1 })];
     const out = selection.orderShard(rows, { bankChannel: 'published', filters: null, avoid: new Set(['missed']), classes: { missed: new Set(['missed']), seen: new Set() } });
     return out.ordered.length === 0 && out.heldBack.length === 1;
   });
   const refusalPage = await selection.selectPage({
-    readShard: async () => new Array(500).fill(0).map((_, i) => ({ id: String(i), question_uid: `q${i}`, status: 'validated', difficulty: 1, categories_csv: 'opening', revision: 1 })),
+    readShard: async () => new Array(500).fill(0).map((_, i) => liveRow({ id: String(i), question_uid: `q${i}`, status: 'validated', difficulty: 'easy', categories_csv: 'opening', revision: 1 })),
     shardCount: 4, pageSize: 20, maxPageSize: 50, maxScanReads: 8, maxRowsPerScan: 200, bankChannel: 'published'
   });
   arm('15h', 'the walk refuses a shard read that exceeds the scan ceiling, serving no items', () =>
     refusalPage.refusal === 'scan_window_exceeded' && (refusalPage.items || []).length === 0
       ? true : JSON.stringify({ refusal: refusalPage.refusal, items: refusalPage.items?.length }));
   const boundedPage = await selection.selectPage({
-    readShard: async (shard) => new Array(157).fill(0).map((_, i) => ({ id: `${shard}-${i}`, question_uid: `bp-${shard}-${i}`, status: 'validated', difficulty: 1, categories_csv: 'opening', revision: 1 })),
+    readShard: async (shard) => new Array(157).fill(0).map((_, i) => liveRow({ id: `${shard}-${i}`, question_uid: `bp-${shard}-${i}`, status: 'validated', difficulty: 'easy', categories_csv: 'opening', revision: 1 })),
     shardCount: 64, pageSize: 20, maxPageSize: 50, maxScanReads: 8, maxRowsPerScan: 200, bankChannel: 'published'
   });
   arm('15i', 'a full walk returns the page and reads exactly one shard (bounded by construction)', () =>
@@ -1383,11 +1401,114 @@ const SCHEMA_TEMPLATE = (over = {}) => JSON.stringify({
     selection.shardOf('bp-000007', 64) === selection.shardOf('bp-000007', 64)
     && selection.shardOf('bp-000007', 64) >= 0 && selection.shardOf('bp-000007', 64) < 64);
   const sparse = await selection.selectPage({
-    readShard: async (shard) => (shard === 0 ? [{ id: 'only', question_uid: 'only', status: 'validated', difficulty: 1, categories_csv: 'opening', revision: 1 }] : []),
+    readShard: async (shard) => (shard === 0 ? [liveRow({ id: 'only', question_uid: 'only', status: 'validated', difficulty: 'easy', categories_csv: 'opening', revision: 1 })] : []),
     shardCount: 4, pageSize: 20, maxPageSize: 50, maxScanReads: 8, maxRowsPerScan: 200, bankChannel: 'published'
   });
   arm('15l', 'a short pool is reported EXHAUSTED rather than padded to the page size', () =>
     sparse.items.length === 1 && sparse.exhausted === true && sparse.nextCursor === null);
+
+
+  /* ═════════ 19 · ACTIVE-REVISION ENFORCEMENT (owner P0, 2026-12-10) ═════════
+   * The defect this section exists for, measured live on 2026-12-10: publishing revision 3 of the 50
+   * pilot boards retired revision 2 by moving active_slot ONLY — the retired row kept
+   * status='validated'. isServable tested status and channel, and compareRows breaks a same-uid tie on
+   * revision ASCENDING, so the retired row sorted FIRST and a limit=1 read returned it. These rows
+   * mirror the three live rows of fa-bm-000001: rev1 withdrawn + active_slot NULL, rev2 VALIDATED +
+   * active_slot NULL, rev3 validated + active_slot = its own uid.
+   * Shape note: selectPage hands back RAW vendor rows, so a page item's uid is `item.question_uid`. */
+  console.log('\n===== 19 · ACTIVE-REVISION ENFORCEMENT (owner P0, 2026-12-10) =====');
+  const REVROW = (n, o) => liveRow({
+    id: `bm-sayc-20261206-v2#fa-rev-${n}`, question_uid: 'fa-rev', bank_id: 'bm-sayc-20261206-v2',
+    status: 'validated', difficulty: 'medium', categories_csv: 'full_auction',
+    bidding_system: 'sayc', revision: n, select_shard: selection.shardOf('fa-rev', 64), ...o
+  });
+  const rev1 = REVROW(1, { status: 'withdrawn', active_slot: null, withdrawn_at: '2026-12-07T22:19:34.000Z' });
+  const rev2 = REVROW(2, { active_slot: null });            // the live trap: validated AND retired
+  const rev3 = REVROW(3, { active_slot: 'fa-rev' });        // the card that is actually published
+  const revOrder = () => selection.orderShard([rev1, rev2, rev3].map((r) => ({ ...r })), {
+    bankChannel: 'published', bankId: 'bm-sayc-20261206-v2', filters: null,
+    avoid: new Set(), recent: new Set(), classes: {}, seed: null, categories: ENUMS.categories
+  });
+  arm('19a', 'of revisions 1, 2 and 3 of ONE uid, exactly the row the pointer names survives', () => {
+    const o = revOrder();
+    return o.ordered.length === 1 && Number(o.ordered[0].row.revision) === 3
+      ? true : JSON.stringify(o.ordered.map((e) => e.row.revision));
+  });
+  arm('19b', 'the retired revision is refused BY NAME on the pointer, not on status', () => {
+    const p = selection.activeServableProblems(rev2, { bankChannel: 'published', bankId: 'bm-sayc-20261206-v2' });
+    return p.length === 1 && /active_slot/.test(p[0]) ? true : JSON.stringify(p);
+  });
+  arm('19c', 'a validated active row with no publication timestamp is refused', () => {
+    const p = selection.activeServableProblems({ ...rev3, published_at: null }, { bankChannel: 'published' });
+    return p.some((x) => /publication timestamp/.test(x)) ? true : JSON.stringify(p);
+  });
+  arm('19d', 'a withdrawal stamp is refused even while status still reads validated', () => {
+    const p = selection.activeServableProblems({ ...rev3, withdrawn_at: '2026-12-10T00:00:00.000Z' }, { bankChannel: 'published' });
+    return p.some((x) => /withdrawal stamp/.test(x)) ? true : JSON.stringify(p);
+  });
+  arm('19e', 'a row from a different bank than the published one is refused', () => {
+    const p = selection.activeServableProblems({ ...rev3, bank_id: 'bm-other' }, { bankChannel: 'published', bankId: 'bm-sayc-20261206-v2' });
+    return p.some((x) => /different bank/.test(x)) ? true : JSON.stringify(p);
+  });
+  arm('19f', 'draft and needs_review are refused by status whatever the pointer says', () => {
+    const bad = ['draft', 'needs_review'].map((st) => selection.activeServableProblems({ ...rev3, status: st }, {})[0] || '');
+    return bad.every((x) => /not validated/.test(x)) ? true : JSON.stringify(bad);
+  });
+
+  /* REQUIREMENT 6, MEASURED — not asserted. The gate runs inside orderShard, which selectPage calls per
+     shard BEFORE items are assembled, before the cursor is derived and before exhaustion is decided. The
+     claim is not merely "history is excluded" but that excluding it costs nothing at the page level. */
+  const mkRows = (n, kind) => [...Array(n).keys()].map((i) => liveRow({
+    id: `${kind}-${i}`, question_uid: `${kind}-${i}`, status: 'validated',
+    active_slot: kind[0] === 'a' ? null : `${kind}-${i}`,
+    difficulty: 'easy', categories_csv: 'opening', revision: kind[0] === 'a' ? 1 : 2
+  }));
+  const walk = (shard0) => selection.selectPage({
+    readShard: async (s2) => (s2 === 0 ? shard0 : []), shardCount: 8, pageSize: 20, maxPageSize: 50,
+    maxScanReads: 8, maxFillReads: 8, maxRowsPerScan: 200, bankChannel: 'published',
+    bankId: 'bm-sayc-20261206-v2', filters: null, categories: ENUMS.categories,
+    avoid: new Set(), recent: new Set(), classes: {}, seed: null
+  });
+  const withHistory = await walk([...mkRows(15, 'aaaold'), ...mkRows(20, 'zzzact')]);  // history FIRST, as returned
+  const withoutHistory = await walk(mkRows(20, 'zzzact'));
+  arm('19g', 'history in the read window yields no empty page and leaks no retired row (20 active served)', () => {
+    const uids = withHistory.items.map((e) => e.question_uid);
+    // 15 retired rows now sort AHEAD of the 20 active ones, so a gate leak both displaces active
+    // rows from the page and puts an 'aaaold-' uid in it. Both are asserted.
+    return uids.length === 20 && uids.every((u) => u.startsWith('zzzact-')) && !uids.some((u) => u.startsWith('aaaold-'))
+      ? true : JSON.stringify({ n: uids.length, leaked: uids.filter((u) => u.startsWith('aaaold-')).length });
+  });
+  arm('19h', 'no additional cursor walk is introduced: identical read count with and without history rows', () =>
+    withHistory.reads === withoutHistory.reads && withHistory.reads === 1
+      ? true : JSON.stringify({ withHistory: withHistory.reads, withoutHistory: withoutHistory.reads }));
+  arm('19i', 'scanned-row accounting stays honest: rowsRead reports the 35 rows the vendor returned vs 20', () =>
+    withHistory.rowsRead === 35 && withoutHistory.rowsRead === 20
+    && withHistory.items.every((e) => String(e.question_uid).startsWith('zzzact-'))
+      ? true : JSON.stringify({ with: withHistory.rowsRead, without: withoutHistory.rowsRead }));
+  const retiredThenActive = await selection.selectPage({
+    readShard: async (s2) => s2 === 0 ? [liveRow({ id: 'h1', question_uid: 'h1', status: 'validated', active_slot: null, difficulty: 'easy', categories_csv: 'opening', revision: 1 })]
+      : s2 === 1 ? [liveRow({ id: 'h2', question_uid: 'h2', status: 'validated', active_slot: 'h2', difficulty: 'easy', categories_csv: 'opening', revision: 1 })] : [],
+    shardCount: 4, pageSize: 1, maxPageSize: 50, maxScanReads: 8, maxFillReads: 8, maxRowsPerScan: 200,
+    bankChannel: 'published', filters: null, categories: ENUMS.categories,
+    avoid: new Set(), recent: new Set(), classes: {}, seed: null
+  });
+  arm('19j', 'a shard of only retired rows does not end the selection: the walk continues and still delivers', () =>
+    retiredThenActive.items[0]?.question_uid === 'h2' && retiredThenActive.reads === 2 && retiredThenActive.exhausted === false
+      ? true : JSON.stringify({ uid: retiredThenActive.items[0]?.question_uid, reads: retiredThenActive.reads, exhausted: retiredThenActive.exhausted }));
+
+  /* REQUIREMENT 4: rollback and history survive; the rule is read-only. */
+  const rolledBack = selection.orderShard(
+    [{ ...rev2, active_slot: 'fa-rev' }, { ...rev3, active_slot: null }],
+    { bankChannel: 'published', bankId: 'bm-sayc-20261206-v2', filters: null, avoid: new Set(), recent: new Set(), classes: {}, seed: null, categories: ENUMS.categories }
+  );
+  arm('19k', 'rollback works unaided: pointing active_slot back at revision 2 makes IT the only servable row', () =>
+    rolledBack.ordered.length === 1 && Number(rolledBack.ordered[0].row.revision) === 2
+      ? true : JSON.stringify(rolledBack.ordered.map((e) => e.row.revision)));
+  arm('19l', 'the rule is pure: it reads columns and returns reasons, never mutating its input rows', () => {
+    const before = JSON.stringify([rev1, rev2, rev3]);
+    revOrder();
+    return JSON.stringify([rev1, rev2, rev3]) === before ? true : 'the gate mutated its input rows';
+  });
 
   console.log('\n===== 16 · FIELD MAPPING (contract §1/§5 → storage column) =====');
   const map = [

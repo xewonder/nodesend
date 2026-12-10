@@ -51,9 +51,15 @@ const PLANTS = [
     id: 'P1',
     file: 'bidding/biddingSelection.js',
     label: 'the per-row exposure gate in the shard ordering is removed (vendor filter trusted instead)',
-    anchor: '    if (!isServable(row, context.bankChannel)) continue;               // gate, per row, not trusted',
-    mutant: '    // plant P1: per-row exposure re-assertion removed; the vendor filter is trusted',
-    expect: ['3m'],
+    anchor: ['    const why = activeServableProblems(row, { bankChannel: context.bankChannel, bankId: context.bankId ?? null });',
+             '    if (why.length) {'].join('\n'),
+    // The whole per-row re-assertion is removed, exactly as the label claims: status, channel, bank_id,
+    // the publication/withdrawal stamps and the pointer all stop being checked, so the vendor filter is
+    // trusted. This is what makes arm 3m redden again; keeping any partial check would leave a plant
+    // that no longer reproduces its own named defect.
+    mutant: ['    const why = [];   // plant P1: per-row exposure re-assertion removed; the vendor filter is trusted',
+             '    if (why.length) {'].join('\n'),
+    expect: ['3m', '19a', '19g'],
     why: 'arm 3m is the measured regime (1b3759b: vendor row isolation absent). Without the re-assertion, draft/withdrawn rows reach the page.'
   },
   {
@@ -78,8 +84,17 @@ const PLANTS = [
     id: 'P4',
     file: 'bidding/biddingNcbStore.js',
     label: 'the uid lookup serves any matching row instead of requiring the ACTIVE validated one',
-    anchor: '    const row = revision ? candidates.sort((a, b) => (Number(b[QC.revision]) || 0) - (Number(a[QC.revision]) || 0))[0] : active?.row;',
-    mutant: '    const row = revision ? candidates.sort((a, b) => (Number(b[QC.revision]) || 0) - (Number(a[QC.revision]) || 0))[0] : (candidates[0] ?? active?.row); // plant P4',
+    anchor: ['    const row = active.row || null;',
+             '    if (!row) return { notFound: true };',
+             '    if (revision && Number(revision) !== Number(row[QC.revision])) return { notFound: true };',
+             "    // Re-assert the whole rule per row rather than trusting the pointer query alone: a filter the",
+             '    // vendor ignored must not decide what a learner sees.',
+             '    if (!isActiveServable(row, { bankChannel: bank.bank.channel, bankId: bank.bank.id })) return { notFound: true };'].join('\n'),
+    // Both defences go: the row is whatever the uid query returned, and the per-row rule that would
+    // still have caught it is dropped. Otherwise the plant silently stops being the defect it names.
+    mutant: ['    const row = (found.rows || [])[0] ?? null;   // plant P4: the pointer is optional and the rule is skipped',
+             '    if (!row) return { notFound: true };',
+             '    if (revision && Number(revision) !== Number(row[QC.revision])) return { notFound: true };'].join('\n'),
     expect: ['3e', '3f', '3n'],
     why: 'a withdrawn/draft row becomes readable by direct uid lookup, which is the door exposure was built to close'
   },
@@ -91,6 +106,15 @@ const PLANTS = [
     mutant: '      ])}&limit=${100000}`);   // plant P5: the scan ceiling is gone',
     expect: ['4c', '4m'],
     why: '4c counts unbounded/over-ceiling reads at 10,000 rows and 4m is the fail-closed claim; both need the bound to exist'
+  },
+  {
+    id: 'P24',
+    file: 'bidding/biddingSelection.js',
+    label: 'the active_slot clause is silenced, so a retired revision stays servable forever',
+    anchor: "    problems.push(`active_slot \"${eq(row?.active_slot) || '(null)'}\" does not name this row \"${uid}\"`);",
+    mutant: '    // plant P24: the pointer refusal is silenced; any validated published row is servable',
+    expect: ['19a', '19b', '19j', '19k'],
+    why: 'the 2026-12-10 production defect exactly: revision 3 publishes, revision 2 keeps status=validated with active_slot NULL, and without this clause the retired row sorts FIRST and is what a learner is served'
   },
   {
     id: 'P6',

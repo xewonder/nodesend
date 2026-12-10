@@ -629,24 +629,37 @@ await arm('S19', 'normaliseSeed/normaliseRecent are total: empty, oversized, dup
   return true;
 });
 
+/* A PRODUCTION-SHAPED servable row: a row the published bank serves carries active_slot equal to its
+   * own question_uid, a published_at stamp and no withdrawn_at — read off live NCB on 2026-12-10. The
+   * inline literals below omitted all three, so under the 2026-12-10 active-revision gate every tier
+   * came back empty and S20/S21 were passing on nothing (S21 threw outright). Section 17 of
+   * verify-bidding-store.mjs is where the RETIRED shape is proven refused on purpose. */
+const liveRow = (o) => ({
+  bank_id: 'bm-x', convention_card: 'none', withdrawn_at: null,
+  published_at: '2026-12-06T22:03:54.000Z', ...o,
+  active_slot: o.active_slot === undefined ? o.question_uid : o.active_slot
+});
+
 await arm('S20', 'shardOrder is a permutation (unseeded = identity) and orderShard tiers are disjoint', () => {
   const perm = shardOrder(64, 'sess-1');
   if (new Set(perm).size !== 64 || perm.some((v, i) => v < 0 || v > 63)) return 'not a permutation';
   if (shardOrder(64, null).join() !== Array.from({ length: 64 }, (_, i) => i).join()) return 'unseeded order changed';
-  const rows = ['a', 'b', 'c', 'd'].map((uid) => ({ question_uid: uid, status: 'validated', categories_csv: 'opening', difficulty: 'easy', bidding_system: 'sayc', revision: 1, id: uid }));
+  const rows = ['a', 'b', 'c', 'd'].map((uid) => liveRow({ question_uid: uid, status: 'validated', categories_csv: 'opening', difficulty: 'easy', bidding_system: 'sayc', revision: 1, id: uid }));
   const out = orderShard(rows, {
     bankChannel: 'published', avoid: new Set(['a']), recent: new Set(['b']), classes: {}, seed: 's', filters: null, categories: ENUMS.categories
   });
   const all = [...out.ordered, ...out.deferred, ...out.heldBack].map((e) => e.row.question_uid);
-  return out.ordered.length === 2 && out.deferred.length === 1 && out.heldBack.length === 1 && new Set(all).size === 4
-    ? true : `tiers wrong: ${JSON.stringify({ o: out.ordered.length, d: out.deferred.length, h: out.heldBack.length })}`;
+  // gateRejected must be 0, or the tiers are empty for the wrong reason and the arm proves nothing
+  return out.ordered.length === 2 && out.deferred.length === 1 && out.heldBack.length === 1
+    && new Set(all).size === 4 && out.gateRejected === 0
+    ? true : `tiers wrong: ${JSON.stringify({ o: out.ordered.length, d: out.deferred.length, h: out.heldBack.length, rejected: out.gateRejected })}`;
 });
 
 await arm('S21', 'the seeded key is stable per (seed,uid), differs per seed, and is zero when unseeded', async () => {
   const pool = (await relay.call('GET', '/__lab/state')).json.pool;
   const u = pool[0].uid;
   const a = normaliseSeed('sess-1').seed;
-  const rows = [{ question_uid: u, status: 'validated', categories_csv: 'opening', difficulty: 'easy', bidding_system: 'sayc', revision: 1, id: 'x' }];
+  const rows = [liveRow({ question_uid: u, status: 'validated', categories_csv: 'opening', difficulty: 'easy', bidding_system: 'sayc', revision: 1, id: 'x' })];
   const rank = (seed) => JSON.stringify(orderShard(rows, { bankChannel: 'published', avoid: new Set(), recent: new Set(), classes: {}, seed, filters: null, categories: ENUMS.categories }).ordered[0].rank);
   return rank(a) === rank(a) && rank('sess-2') !== rank(a) && Number(rank(null).match(/"shuffle":(\d+)/)[1]) === 0
     ? true : `seeded rank unstable: ${rank(a)} / ${rank('sess-2')} / ${rank(null)}`;

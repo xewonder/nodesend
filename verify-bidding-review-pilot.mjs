@@ -23,7 +23,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const express = require('express');
 import { createBiddingRouter } from './bidding/biddingAuthorization.js';
-import { rowMatchesFilters, filterSignature, normaliseFilters } from './bidding/biddingSelection.js';
+import { rowMatchesFilters, filterSignature, normaliseFilters, selectPage, orderShard, isActiveServable, activeServableProblems } from './bidding/biddingSelection.js';
 
 const OWNER = 'owner-user-id-0DWBJlKL';
 const LEARNER = 'learner-user-id-abc123';
@@ -204,9 +204,13 @@ const pilotFilters = (rev) => ({ ...FILTERS, pilot: { revision: rev } });
     rowMatchesFilters(rev3, pilotFilters(3)) === true, 'rev3 active rejected');
   arm('P15', 'the pilot gate REJECTS the retired revision-2 row that normal selection would rank first',
     rowMatchesFilters(rev2, pilotFilters(3)) === false, 'rev2 accepted by the pilot gate');
-  arm('P16', 'the pilot gate rejects a revision-3 row whose active_slot pointer is not set',
-    rowMatchesFilters(rev3Inactive, pilotFilters(3)) === false && rowMatchesFilters(rev1, pilotFilters(3)) === false,
-    'inactive/withdrawn row accepted');
+  // Consolidated: the pointer rule now lives once, in activeServableProblems, applied by orderShard —
+  // rowMatchesFilters only pins the revision. Asserted against the authority, plus the tier effect.
+  arm('P16', 'the rule rejects a revision-3 row whose active_slot pointer is not set, and a withdrawn one',
+    isActiveServable(rev3Inactive, { bankChannel: 'published' }) === false
+      && isActiveServable(rev1, { bankChannel: 'published' }) === false
+      && orderShard([rev3Inactive, rev1], { bankChannel: 'published', filters: pilotFilters(3), avoid: new Set(), recent: new Set(), classes: {}, seed: null, categories: ['full_auction'] }).ordered.length === 0,
+    'an inactive or withdrawn row was still accepted');
 
   /* Documents the pre-existing behaviour this cycle is forbidden to change: with NO pilot filter a
      retired-but-validated older revision still passes the normal gate. Reported, not silently fixed. */
@@ -220,6 +224,76 @@ const pilotFilters = (rev) => ({ ...FILTERS, pilot: { revision: rev } });
   arm('P18', 'the pilot joins the cursor signature, and a non-pilot signature is byte-identical to before',
     sigNormal !== sigPilot && sigNormal === sigNormalRecomputed,
     `normal=${sigNormal} pilot=${sigPilot} recomputed=${sigNormalRecomputed}`);
+}
+
+/* ── P19..P23: pilot exhaustion with a POPULATED recency ledger (requirement 8) ─────────────
+ * Each of the 50 boards also carries its RETIRED revision 2 in the same shard, and that retired row
+ * sorts ahead of the published one by uid, so the walk is tested against the exact shape that caused
+ * the 2026-12-10 defect. The ledger is grown with every board actually delivered — what the shipped
+ * client does — so "no repeats until all 50" is measured, not assumed. */
+{
+  const SHARD = 3;
+  const mk = (uid, rev, active) => ({
+    id: uid + '@' + rev, bank_id: 'bm-x', question_uid: uid, revision: rev, status: 'validated',
+    active_slot: active ? uid : null, published_at: '2026-12-06T22:03:54.000Z', withdrawn_at: null,
+    difficulty: 'medium', bidding_system: 'sayc', convention_card: 'none',
+    categories_csv: 'full_auction', select_shard: SHARD
+  });
+  const rows = [];
+  for (let i = 0; i < 50; i += 1) {
+    const uid = 'z-pilot-' + String(i).padStart(2, '0');
+    rows.push(mk(uid, 2, false));   // retired: validated, pointer moved away
+    rows.push(mk(uid, 3, true));    // published
+  }
+  const readShard = async (s) => (s === SHARD ? rows.slice() : []);
+  const walkOne = async (ledger, seed) => selectPage({
+    readShard,
+    filters: { difficulties: [], categories: ['full_auction'], biddingSystems: [], conventionCards: [], pilot: { revision: 3 } },
+    bankChannel: 'published', bankId: 'bm-x', categories: ['full_auction'], avoid: new Set(),
+    classes: { missed: new Set(), seen: new Set() }, seed, recent: ledger,
+    recentOrder: new Map(Array.from(ledger).map((u, i) => [u, i])),
+    shardCount: 16, pageSize: 1, maxPageSize: 20, maxScanReads: 32, maxFillReads: 32, maxRowsPerScan: 400
+  });
+
+  const runWalk = async (seed) => {
+    const order = [];                 // FRESH boards, in delivery order
+    const ledger = new Set();
+    let badRevision = null;
+    let firstRepeatAt = null;         // the read index at which a already-shown board came back
+    let repeatLabelled = null;        // and whether the page SAID so
+    for (let i = 0; i < 90; i += 1) {
+      const page = await walkOne(ledger, seed);
+      const item = (page.items || [])[0];
+      if (!item) { firstRepeatAt = i; repeatLabelled = 'no-item'; break; }
+      if (Number(item.revision) !== 3) { badRevision = item.question_uid + '@' + item.revision; break; }
+      if (ledger.has(item.question_uid)) {
+        firstRepeatAt = i;
+        repeatLabelled = (page.repeatUids || []).includes(item.question_uid) ? 'labelled' : 'UNLABELLED';
+        break;
+      }
+      order.push(item.question_uid);
+      ledger.add(item.question_uid);
+    }
+    return { order, firstRepeatAt, repeatLabelled, badRevision };
+  };
+
+  const first = await runWalk('pilot-session-1');
+  arm('P19', 'with a populated ledger the pilot delivers EXACTLY 50 unique boards before anything repeats',
+    first.order.length === 50 && new Set(first.order).size === 50 && first.firstRepeatAt === 50,
+    'fresh=' + first.order.length + ' unique=' + new Set(first.order).size + ' firstRepeatAt=' + first.firstRepeatAt);
+  arm('P20', 'no superseded revision is ever eligible during the walk',
+    first.badRevision === null, 'served ' + first.badRevision);
+  arm('P21', 'completion is EXPLICIT: the 51st read is either no board or a LABELLED repeat, never a silent duplicate',
+    first.repeatLabelled === 'labelled' || first.repeatLabelled === 'no-item',
+    'repeatLabelled=' + first.repeatLabelled);
+
+  const second = await runWalk('pilot-session-2');
+  arm('P22', 'restart works: all 50 boards are fresh again from an empty ledger',
+    second.order.length === 50 && new Set(second.order).size === 50 && second.badRevision === null
+      && second.firstRepeatAt === 50,
+    'after restart fresh=' + second.order.length + ' firstRepeatAt=' + second.firstRepeatAt);
+  arm('P23', 'the restarted walk is a different order, not the same sequence replayed',
+    second.order.join('|') !== first.order.join('|'), 'identical order across two session seeds');
 }
 
 const failed = results.filter((r) => !r.ok);

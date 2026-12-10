@@ -38,7 +38,7 @@
 
 const { toBiddingVendorUtc, fromBiddingVendorUtc } = require('./biddingTimestamp.js');
 const {
-  normaliseFilters, filterSignature, parseCursor, selectPage, isServable, shardOf
+  normaliseFilters, filterSignature, parseCursor, selectPage, isServable, isActiveServable, shardOf
 } = require('./biddingSelection.js');
 const { canonical } = require('./biddingSchema.js');
 // ONE definition of the auction rules, imported from the preflight rather than restated here: the write
@@ -269,7 +269,7 @@ function createBiddingNcbStore({ client, schema, now = Date.now }) {
         // bounded scan is the one that can honour the revision promise.
         ? { shard: shardOf(context.dueMisses[0], L.shard_count), ordinal: 0 }
         : null),
-      bankChannel: 'published', categories: schema.enumerations.categories,
+      bankChannel: 'published', bankId: bank.bank.id, categories: schema.enumerations.categories,
       avoid: context.avoid, classes: { missed: context.missed, seen: context.seen },
       seed, recent: recentSet, recentOrder,
       shardCount: L.shard_count, pageSize: size, maxPageSize: L.max_page_size,
@@ -453,16 +453,18 @@ function createBiddingNcbStore({ client, schema, now = Date.now }) {
     ])}&limit=4`);
     if (found.refusal) return { unavailable: true, reason: found.refusal, detail: found.detail };
 
-    const active = revision ? null : await activeRowOf(uid, bank.bank.id);
+    /* The POINTER is the authority for every read, including one that names a revision: `?revision=N` is
+       a MATCHER on the active row, never a way to fetch a superseded card. A learner who needs the exact
+       revision they answered uses the history route, which is bounded by that learner's own attempt and
+       deliberately still resolves retired rows — so history and rollback are preserved untouched. */
+    const active = await activeRowOf(uid, bank.bank.id);
     if (active?.unavailable) return { unavailable: true, reason: active.reason };
-    const candidates = (found.rows || [])
-      .filter((row) => eq(row[QC.questionUid]) === uid)
-      .filter((row) => canonical(row[QC.status]) === 'validated')
-      .filter((row) => eq(row[QC.bankId]) === eq(bank.bank.id))
-      .filter((row) => revision ? Number(row[QC.revision]) === Number(revision) : true);
-    if (candidates.length === 0) return { notFound: true };
-    const row = revision ? candidates.sort((a, b) => (Number(b[QC.revision]) || 0) - (Number(a[QC.revision]) || 0))[0] : active?.row;
+    const row = active.row || null;
     if (!row) return { notFound: true };
+    if (revision && Number(revision) !== Number(row[QC.revision])) return { notFound: true };
+    // Re-assert the whole rule per row rather than trusting the pointer query alone: a filter the
+    // vendor ignored must not decide what a learner sees.
+    if (!isActiveServable(row, { bankChannel: bank.bank.channel, bankId: bank.bank.id })) return { notFound: true };
     const decisions = await decisionsFor(row, summarise(row, bank.bank));
     if (decisions?.unavailable) return { unavailable: true, reason: decisions.reason };
     if (decisions?.contentError) return { refusal: decisions.contentError, detail: decisions.detail };
@@ -532,7 +534,7 @@ function createBiddingNcbStore({ client, schema, now = Date.now }) {
     const size = Math.max(1, Math.min(Number(limit) || L.page_size, L.max_page_size));
     const page = await selectPage({
       readShard: makeShardReader(bank.bank.id),
-      filters: filters ?? null, cursor, bankChannel: 'published',
+      filters: filters ?? null, cursor, bankChannel: 'published', bankId: bank.bank.id,
       categories: schema.enumerations.categories,
       avoid: new Set(), classes: { missed: new Set(), seen: new Set() },
       shardCount: L.shard_count, pageSize: size, maxPageSize: L.max_page_size,

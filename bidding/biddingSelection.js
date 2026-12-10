@@ -159,10 +159,55 @@ function shardOrder(shardCount, seed) {
 
 // ── exposure gate ───────────────────────────────────────────────────────────
 
-/** The only content a player-facing route may serve. */
+/** Kept as the narrow status/channel question it always was, so a caller asking "is this row's STATE
+ *  servable" still gets a truthful answer. The ACTIVE-REVISION rule below is what delivery enforces. */
 function isServable(row, bankChannel) {
   return SERVABLE_QUESTION_STATUSES.includes(canonical(row?.status))
     && SERVABLE_BANK_CHANNELS.includes(canonical(bankChannel));
+}
+
+/* ── ACTIVE-REVISION ENFORCEMENT (owner P0, 2026-12-10) ─────────────────────
+ * ONE rule, consulted by every path that can put a question in front of a player. A question is
+ * servable only when ALL of these hold:
+ *   · it belongs to the published bank (channel re-asserted per row, plus bank_id when the caller
+ *     knows it — a filter the vendor ignored must not decide what a learner sees);
+ *   · its status is `validated`, which excludes draft, needs_review and withdrawn outright;
+ *   · it carries a publication timestamp;
+ *   · it carries NO withdrawal stamp;
+ *   · `active_slot === question_uid`, i.e. the pointer names THIS revision.
+ *
+ * WHY THE LAST CLAUSE EXISTS. Publishing revision 3 retires revision 2 by moving `active_slot`, but it
+ * does NOT change revision 2's status: the retired row stays `validated`. A gate that reads status alone
+ * therefore still serves it, and because `compareRows` breaks a same-uid tie on revision ASCENDING, the
+ * retired row sorts FIRST — measured on the shipped code with live-shaped rows, a `limit=1` read returns
+ * revision 2 while revision 3 is the published card. Ordering can never be the guard, so identity is.
+ *
+ * Nothing here touches stored history: no row is deleted or re-stamped, every revision keeps its rows,
+ * and flipping the pointer back to an older revision makes it servable again, so rollback still works.
+ * The one path that legitimately reads an out-of-exposure revision is a learner's own answer history,
+ * which does NOT go through this rule — it is bounded by that learner's attempt, not by browsing. */
+function activeServableProblems(row, { bankChannel = null, bankId = null } = {}) {
+  const problems = [];
+  const status = canonical(row?.status);
+  if (status !== 'validated') problems.push(`status "${status || '(blank)'}" is not validated`);
+  else if (!SERVABLE_QUESTION_STATUSES.includes(status)) problems.push(`status "${status}" is outside the servable set`);
+  if (bankChannel !== null && !SERVABLE_BANK_CHANNELS.includes(canonical(bankChannel))) {
+    problems.push(`bank channel "${canonical(bankChannel) || '(blank)'}" is not published`);
+  }
+  if (bankId !== null && eq(row?.bank_id) !== eq(bankId)) problems.push('row belongs to a different bank than the published one');
+  if (eq(row?.withdrawn_at) !== '') problems.push('row carries a withdrawal stamp');
+  if (eq(row?.published_at) === '') problems.push('row has no publication timestamp');
+  const uid = eq(row?.question_uid);
+  if (uid === '') problems.push('row names no question_uid');
+  else if (eq(row?.active_slot) !== uid) {
+    problems.push(`active_slot "${eq(row?.active_slot) || '(null)'}" does not name this row "${uid}"`);
+  }
+  return problems;
+}
+
+/** The boolean form of the rule above. */
+function isActiveServable(row, opts = {}) {
+  return activeServableProblems(row, opts).length === 0;
 }
 
 // ── filters ─────────────────────────────────────────────────────────────────
@@ -219,16 +264,11 @@ function rowMatchesFilters(row, filters) {
     const held = String(row?.categories_csv ?? '').split(',').map(canonical).filter(Boolean);
     if (!filters.categories.some((c) => held.includes(c))) return false;
   }
-  /* REVIEW PILOT (owner-only, 2026-12-10). A pilot read is pinned to ONE revision of the ACTIVE row,
-   * so it is gated here rather than left to ordering. This is also the only place in the selection that
-   * looks at `active_slot`: `isServable` tests status and bank channel alone, and `compareRows` breaks a
-   * same-uid tie on revision ASCENDING, so without this gate a retired revision left at
-   * status='validated' outranks the revision the pointer names. Normal reads are untouched — `filters.pilot`
-   * is only ever set by the owner-authorised pilot route. */
+  /* REVIEW PILOT (owner-only, 2026-12-10). The pilot additionally pins ONE revision. Being an ACTIVE
+     row is NOT decided here — `activeServableProblems` is the single authority, applied in `orderShard`
+     before any tiering, so this clause cannot be bypassed by sorting or by a revision number. */
   if (filters.pilot) {
     if (Number(row?.revision) !== Number(filters.pilot.revision)) return false;
-    const uid = eq(row?.question_uid);
-    if (uid === '' || eq(row?.active_slot) !== uid) return false;
   }
   return true;
 }
@@ -293,8 +333,17 @@ function orderShard(rows, context = {}) {
   const fresh = [];
   const deferred = [];
   const heldBack = [];
+  let gateRejected = 0;
+  const gateReasons = [];
   for (const row of rows || []) {
-    if (!isServable(row, context.bankChannel)) continue;               // gate, per row, not trusted
+    // Gate per row, never trusting the vendor filter, and never trusting ordering: the active-revision
+    // rule below is what keeps a retired revision out of the page no matter how it sorts.
+    const why = activeServableProblems(row, { bankChannel: context.bankChannel, bankId: context.bankId ?? null });
+    if (why.length) {
+      gateRejected += 1;
+      if (gateReasons.length < 3) gateReasons.push(`${eq(row?.question_uid)}@${row?.revision}: ${why[0]}`);
+      continue;
+    }
     if (!rowMatchesFilters(row, context.filters)) continue;
     const uid = eq(row.question_uid);
     const entry = { row, uid, rank: rankOf(row, { ...context, classes }) };
@@ -307,7 +356,7 @@ function orderShard(rows, context = {}) {
   fresh.sort((x, y) => compareRows(x.rank, y.rank));
   deferred.sort((x, y) => compareRows(x.rank, y.rank));
   heldBack.sort((x, y) => compareRows(x.rank, y.rank));
-  return { ordered: fresh, deferred, heldBack };
+  return { ordered: fresh, deferred, heldBack, gateRejected, gateReasons };
 }
 
 // ── cursor ──────────────────────────────────────────────────────────────────
@@ -382,7 +431,7 @@ async function selectPage(options = {}) {
   const {
     readShard, filters = null, bankChannel = null, categories = [],
     avoid = new Set(), recent = new Set(), recentOrder = null,
-    classes = { missed: new Set(), seen: new Set() }, cursor = null, seed = null,
+    classes = { missed: new Set(), seen: new Set() }, cursor = null, seed = null, bankId = null,
     shardCount = 64, pageSize = 20, maxPageSize = 50, maxScanReads = 8, maxRowsPerScan = 200, maxFillReads = maxScanReads
   } = options;
   if (typeof readShard !== 'function') return { refusal: 'selection_transport_missing' };
@@ -415,7 +464,7 @@ async function selectPage(options = {}) {
   }
   let shard = order[pos];
 
-  const contextOf = () => ({ filters, bankChannel, categories, classes, avoid, recent, seed });
+  const contextOf = () => ({ filters, bankChannel, categories, classes, avoid, recent, seed, bankId });
 
   while (items.length < size && reads.count < (items.length ? maxScanReads : fillCeiling) && visited.size < order.length) {
     if (!cache.has(shard)) {
@@ -531,7 +580,9 @@ async function selectPage(options = {}) {
 
 module.exports = {
   SERVABLE_QUESTION_STATUSES, SERVABLE_BANK_CHANNELS,
-  isServable, normaliseFilters, rowMatchesFilters, rankOf, orderShard,
+  isServable,
+  isActiveServable,
+  activeServableProblems, normaliseFilters, rowMatchesFilters, rankOf, orderShard,
   buildCursor, parseCursor, filterSignature, selectPage, shardOf,
   fnv1a, normaliseSeed, normaliseRecent, shuffleKeyOf, shardOrder
 };
